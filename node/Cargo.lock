@@ -536,6 +536,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nb-seeder"
+version = "1.1.0"
+dependencies = [
+ "blake3",
+ "nb-chain",
+ "nb-node",
+]
+
+[[package]]
 name = "nb-store"
 version = "1.1.0"
 dependencies = [

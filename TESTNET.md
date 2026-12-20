@@ -59,7 +59,7 @@ with the addresses given in the launch announcement: `--seed <host>:17350` (repe
 ## Quick start with Docker
 
 ```sh
-git clone <repository> neuralblock && cd neuralblock
+git clone https://github.com/neuralblockco/neuralblock.git neuralblock && cd neuralblock
 export NB_NETWORK=testnet NB_P2P_PORT=17350 NB_WORK_PORT=17351 NB_RPC_PORT=17352
 export NB_MINER_ADDRESS=tneu1q...          # make one with: docker run --rm nb-node:local nb-wallet --testnet new
 export NB_SEEDS=<seed host>:17350          # from the launch announcement, until seeds are built in
