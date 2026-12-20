@@ -40,7 +40,7 @@ if [ "${NB_NETWORK:-}" = regtest ]; then
     fi
   done
 else
-  . /usr/local/lib/nb/lanes.sh
+  . /usr/local/bin/nb-lanes.sh
   fetch_lanes
 fi
 exec "$miner" "$@"

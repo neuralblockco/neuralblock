@@ -29,7 +29,7 @@ data="${NB_DATA_DIR:-/data}"
 lanes="${NB_LANES_DIR:-$data/lanes}"
 
 # One or more lane files (testnet: the root-A file and the easy-data warm-up file): docker/lanes.sh.
-. /usr/local/lib/nb/lanes.sh
+. /usr/local/bin/nb-lanes.sh
 fetch_lanes
 
 # The network's flag for nb-node and nb-wallet (nb-wallet decodes an address with the network's prefix: neu, tneu,

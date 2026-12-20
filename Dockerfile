@@ -46,7 +46,7 @@ FROM runtime AS node
 LABEL org.opencontainers.image.title="nb-node"
 COPY --from=build /out/nb-node /out/nb-wallet /usr/local/bin/
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-COPY --chmod=0644 docker/lanes.sh /usr/local/lib/nb/lanes.sh
+COPY --chmod=0644 docker/lanes.sh /usr/local/bin/nb-lanes.sh
 ENV NB_DATA_DIR=/data
 VOLUME ["/data"]
 EXPOSE 7350 17350 27350
@@ -61,6 +61,6 @@ FROM runtime AS miner-cpu
 LABEL org.opencontainers.image.title="nb-miner-cpu"
 COPY --from=build /out/nb-miner-cpu /usr/local/bin/
 COPY --chmod=0755 docker/miner-entrypoint.sh /usr/local/bin/nb-miner-entry
-COPY --chmod=0644 docker/lanes.sh /usr/local/lib/nb/lanes.sh
+COPY --chmod=0644 docker/lanes.sh /usr/local/bin/nb-lanes.sh
 ENTRYPOINT ["nb-miner-entry", "nb-miner-cpu"]
 CMD ["--node", "127.0.0.1:7351", "--data", "/data/lanes", "--plain"]

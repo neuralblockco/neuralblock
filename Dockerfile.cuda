@@ -43,7 +43,7 @@ LABEL org.opencontainers.image.title="nb-miner-gpu" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /out/nb-miner-gpu /usr/local/bin/
 COPY --chmod=0755 docker/miner-entrypoint.sh /usr/local/bin/nb-miner-entry
-COPY --chmod=0644 docker/lanes.sh /usr/local/lib/nb/lanes.sh
+COPY --chmod=0644 docker/lanes.sh /usr/local/bin/nb-lanes.sh
 USER nb:nb
 WORKDIR /data
 ENTRYPOINT ["nb-miner-entry", "nb-miner-gpu"]
