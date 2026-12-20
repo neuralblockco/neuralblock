@@ -3,6 +3,7 @@ name: ci
 
 on:
   push:
+    branches: ["main"]
     # A version tag (v1.1.0-pre-mainnet.1, ...) also builds the release and publishes it as a draft for signing.
     tags: ["v*"]
   pull_request:
