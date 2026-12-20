@@ -32,17 +32,23 @@ lanes="${NB_LANES_DIR:-$data/lanes}"
 . /usr/local/lib/nb/lanes.sh
 fetch_lanes
 
+# The network's flag for nb-node and nb-wallet (nb-wallet decodes an address with the network's prefix: neu, tneu,
+# rneu).
+case "${NB_NETWORK:-mainnet}" in
+  mainnet) netflag= ;;
+  testnet) netflag=--testnet ;;
+  regtest) netflag=--regtest ;;
+  *) echo "nb: NB_NETWORK must be mainnet, testnet or regtest" >&2; exit 64 ;;
+esac
+
 if [ -n "${NB_MINER_ADDRESS:-}" ]; then
-  NB_MINER_LOCK="$(nb-wallet lock-of "$NB_MINER_ADDRESS")"
+  # shellcheck disable=SC2086
+  NB_MINER_LOCK="$(nb-wallet $netflag lock-of "$NB_MINER_ADDRESS")" || {
+    echo "nb: NB_MINER_ADDRESS is not a ${NB_NETWORK:-mainnet} address" >&2; exit 64; }
 fi
 
 set -- nb-node --run --datadir "$data/chain" --lanes "$lanes" --listen "${NB_LISTEN:-0.0.0.0}" --color never
-case "${NB_NETWORK:-mainnet}" in
-  mainnet) ;;
-  testnet) set -- "$@" --testnet ;;
-  regtest) set -- "$@" --regtest ;;
-  *) echo "nb: NB_NETWORK must be mainnet, testnet or regtest" >&2; exit 64 ;;
-esac
+[ -z "$netflag" ] || set -- "$@" "$netflag"
 # Ports per network (the consensus rules): mainnet 7350-7352, testnet 17350-17352, regtest 27350-27352. compose.yaml
 # passes the mainnet ports unless told otherwise; a test network on them would not meet its peers.
 if [ "${NB_NETWORK:-mainnet}" != mainnet ]; then

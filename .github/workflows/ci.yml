@@ -91,7 +91,7 @@ jobs:
             'nb-wallet --regtest --wallet /tmp/w.neuwallet new >/dev/null 2>&1 && nb-wallet --regtest --wallet /tmp/w.neuwallet address')
           echo "payout address $addr"
           echo "NB_MINER_ADDRESS=$addr" >> "$GITHUB_ENV"
-          NB_MINER_ADDRESS=$addr docker compose --profile cpu up -d node miner
+          NB_MINER_ADDRESS=$addr docker compose --profile cpu up -d node miner || { docker compose --profile cpu logs --tail 80; exit 1; }
           height() { docker compose exec -T node curl -s -m 5 -X POST -H 'content-type: application/json' \
             -d '{"method":"getblockcount","params":[]}' http://127.0.0.1:27352 | grep -oE '"result": *[0-9]+' | grep -oE '[0-9]+$'; }
           for i in $(seq 1 120); do h=$(height || true); [ "${h:-0}" -ge 3 ] && break; sleep 5; done
