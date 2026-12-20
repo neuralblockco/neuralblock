@@ -160,14 +160,15 @@ fn wallet_with_the_treasury_key_sees_and_spends_the_treasury_share() {
     let _ = std::fs::remove_dir_all(&wallet_dir);
 }
 
-// A created key file reads back with its key; on Unix it is readable by its owner only.
+// A created wallet file (.neuwallet v1) reads back with its key; on Unix it is readable by its owner only.
 #[test]
 fn a_created_key_file_reads_back_and_is_private() {
     let dir = temp_dir("keyfile");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("wallet.txt");
-    let created = Wallet::create(&path).expect("create");
-    let loaded = Wallet::load(&path).expect("load");
+    let path = dir.join("wallet.neuwallet");
+    let created = Wallet::create_encrypted(&path, "pw").expect("create");
+    assert_eq!(Wallet::format_of(&path).unwrap(), nb_keystore::Format::V1);
+    let loaded = Wallet::load_with_password(&path, "pw").expect("load");
     assert_eq!(loaded.keys.len(), 1);
     assert_eq!(loaded.keys[0].lock_data, created.keys[0].lock_data);
     #[cfg(unix)]
@@ -210,11 +211,63 @@ fn an_encrypted_key_file_needs_its_password() {
     assert!(Wallet::is_encrypted(&path).unwrap());
     assert_eq!(Wallet::load_with_password(&path, "pw one").unwrap().keys.len(), 2);
 
+    // A plain key-line file is read as it is, and its first write makes it an encrypted v1 file after a backup copy.
     let plain = dir.join("plain.txt");
-    let mut wallet = Wallet::create(&plain).expect("create plain");
+    std::fs::write(&plain, key_line(&MlDsa65Key::from_seed([31u8; 32]))).unwrap();
+    let mut wallet = Wallet::load(&plain).expect("plain key lines");
+    assert!(matches!(wallet.save(), Err(nb_wallet::WalletError::NeedsPassword)));
     wallet.encrypt("pw three").unwrap();
     assert!(Wallet::is_encrypted(&plain).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("plain.txt.v0-backup")).unwrap(),
+        key_line(&MlDsa65Key::from_seed([31u8; 32]))
+    );
     assert_eq!(Wallet::load_with_password(&plain, "pw three").unwrap().keys[0].lock_data, wallet.keys[0].lock_data);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// The phrase: `new` prints 24 words, `restore` from them on another file gives the same first address and 20 + 20
+// keys, `new-address` derives the next one, and `upgrade` turns a plain key-line file into v1 with a backup.
+#[test]
+fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
+    let dir = temp_dir("cli-phrase");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |file: &str, command: &[&str], env: &[(&str, &str)]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nb-wallet"))
+            .args(["--regtest", "--wallet", dir.join(file).to_str().unwrap()])
+            .args(command)
+            .env("NB_WALLET_PASSWORD", "pw words")
+            .envs(env.iter().copied())
+            .output()
+            .expect("nb-wallet runs");
+        assert!(out.status.success(), "{command:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let created = run("a.neuwallet", &["new"], &[]);
+    let phrase = created.lines().find_map(|l| l.strip_prefix("recovery phrase ")).expect("the words").to_string();
+    assert_eq!(phrase.split(' ').count(), 24);
+    let first = run("a.neuwallet", &["address"], &[]);
+    assert!(first.starts_with("rneu1q"));
+    run("b.neuwallet", &["restore"], &[("NB_WALLET_PHRASE", phrase.to_uppercase().as_str())]);
+    assert_eq!(run("b.neuwallet", &["address"], &[]), first);
+    assert_eq!(run("b.neuwallet", &["list"], &[]).lines().count(), 40);
+    let next = run("a.neuwallet", &["new-address"], &[]);
+    let list = run("a.neuwallet", &["list"], &[]);
+    assert_eq!(list.lines().nth(1).map(|a| format!("address {a}\n")), Some(next.clone()));
+    // A passphrase gives another wallet.
+    run(
+        "c.neuwallet",
+        &["restore", "--passphrase"],
+        &[("NB_WALLET_PHRASE", phrase.as_str()), ("NB_WALLET_PASSPHRASE", "extra")],
+    );
+    assert_ne!(run("c.neuwallet", &["address"], &[]), first);
+    // An older plain file: readable, then upgraded with a backup copy.
+    std::fs::write(dir.join("old.txt"), key_line(&MlDsa65Key::from_seed([41u8; 32]))).unwrap();
+    let before = run("old.txt", &["address"], &[]);
+    run("old.txt", &["upgrade"], &[]);
+    assert_eq!(Wallet::format_of(dir.join("old.txt")).unwrap(), nb_keystore::Format::V1);
+    assert!(dir.join("old.txt.v0-backup").exists());
+    assert_eq!(run("old.txt", &["address"], &[]), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

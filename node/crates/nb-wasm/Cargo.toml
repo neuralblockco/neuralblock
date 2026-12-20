@@ -1,6 +1,6 @@
 [package]
 name = "nb-wasm"
-description = "NeuralBlock's wallet core for WebAssembly: keys, addresses, transactions, sighashes, ML-DSA-65 signatures and multisig witnesses from nb-tx, behind a dependency-free C ABI."
+description = "NeuralBlock's wallet core for WebAssembly: keys, addresses, transactions, sighashes, ML-DSA-65 signatures and multisig witnesses from nb-tx, and the .neuwallet file and recovery phrase from nb-keystore, behind a dependency-free C ABI."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 nb-tx = { path = "../nb-tx" }
+nb-keystore = { path = "../nb-keystore" }
+nb-json = { path = "../nb-json" }
+zeroize = "1"
 
 [lints]
 workspace = true

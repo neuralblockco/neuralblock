@@ -1,24 +1,32 @@
 // Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
-//! Key file, coin scan, coin selection and transaction building.
+//! Wallet file, coin scan, coin selection and transaction building.
 //!
-//! Key file: UTF-8 text with one ML-DSA-65 key per line, `mldsa65:` and 64 hexadecimal characters (the 32-byte FIPS
-//! 204 key-generation seed). Blank lines and lines starting with `#` are skipped and a repeated key is read once. The
-//! file can be encrypted with a password (`encryption`). Each key controls one lock of type 3 (ML-DSA-65, the only
-//! lock type) with `lock_data = BLAKE3("nb-mldsa65" || public key)`.
+//! Wallet file: `.neuwallet` v1 (the protocol rules), read and written by `nb-keystore`, the same code the web and desktop
+//! wallets run: an encrypted JSON file with the recovery phrase's master secret, imported keys, labels, the address
+//! book, multisig descriptors, pending payments and settings. Older files (plain `mldsa65:` key lines, the encrypted
+//! `nb-wallet-encrypted 1` text, the web wallet's vault, the treasury app's signer vault) are read through
+//! `nb_keystore::legacy` and written back as v1 only on `upgrade` or on the next write, after a backup copy. Plain key
+//! lines stay readable (an import format) and are never written. Each key controls one lock of type 3 (ML-DSA-65, the
+//! only lock type) with `lock_data = BLAKE3("nb-mldsa65" || public key)`.
 //!
 //! Amounts are u64 base units of 10^-8 coin.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nb_chain::params::COINBASE_MATURITY;
 use nb_chain::tx::{LOCK_MLDSA65, Lock, MlDsa65Key, Transaction, TxIn, TxOut};
 use nb_chain::{Block, OutPoint};
+use nb_keystore::container::{KdfParams, KdfPolicy};
+use nb_keystore::derive::CHAIN_RECEIVE;
+use nb_keystore::legacy::{self, Format, ReadOptions};
+use nb_keystore::wallet::RESTORE_GAP;
+use nb_keystore::{KeystoreError, Network, WalletData};
 use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 use crate::address::{AddressError, decode_address, encode_address};
-use crate::encryption::{self, EncryptionError};
 use crate::rpc::RpcClient;
 
 /// Fee of every payment: 0.0001 coin. Wallet policy; consensus only requires
@@ -45,9 +53,12 @@ pub enum WalletError {
     MissingKey([u8; 32]),
     Sign(String),
     Amount(AmountError),
-    /// The key file is encrypted and no password was given.
+    /// The wallet file is encrypted and no password was given.
     Encrypted,
-    Encryption(EncryptionError),
+    /// The wallet has no password to write it with (it was read from plain key lines).
+    NeedsPassword,
+    /// Reading, converting or writing the wallet file.
+    Keystore(KeystoreError),
 }
 
 impl std::fmt::Display for WalletError {
@@ -64,7 +75,10 @@ impl std::fmt::Display for WalletError {
             WalletError::Sign(e) => write!(f, "sign: {e}"),
             WalletError::Amount(e) => write!(f, "amount: {e}"),
             WalletError::Encrypted => write!(f, "the wallet is encrypted: its password is needed"),
-            WalletError::Encryption(e) => write!(f, "{e}"),
+            WalletError::NeedsPassword => {
+                write!(f, "the wallet is written as an encrypted .neuwallet file: a password is needed")
+            }
+            WalletError::Keystore(e) => write!(f, "{e}"),
         }
     }
 }
@@ -77,26 +91,18 @@ impl From<std::io::Error> for WalletError {
     }
 }
 
+impl From<KeystoreError> for WalletError {
+    fn from(e: KeystoreError) -> Self {
+        WalletError::Keystore(e)
+    }
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The prefix of a key line.
-pub const KEY_PREFIX: &str = "mldsa65:";
-
-fn parse_secret(line: &str) -> Result<[u8; 32], String> {
-    let Some(text) = line.strip_prefix(KEY_PREFIX) else {
-        return Err("a key line is mldsa65: and 64 hex characters (Ed25519 keys are not used on NeuralBlock)".into());
-    };
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("a secret is 64 hex characters".into());
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| "secret is not hex")?;
-    }
-    Ok(out)
-}
+pub const KEY_PREFIX: &str = legacy::KEY_PREFIX;
 
 /// Writes `bytes` to `tmp` (mode 0600 on Unix), syncs it, renames it over `path` and syncs the directory.
 fn replace_file(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -120,6 +126,28 @@ fn replace_file(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The current time in RFC 3339 (UTC, seconds), for a new wallet's `created`.
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil date of a day count (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// The network of this process (from the address prefix the command line set).
+pub fn current_network() -> Network {
+    Network::from_prefix(crate::address::prefix()).unwrap_or(Network::Mainnet)
+}
+
 /// One ML-DSA-65 key and the lock it controls: `lock_data`, whose bech32m form is `address` (`neu1q...`).
 pub struct WalletKey {
     pub secret: [u8; 32],
@@ -136,8 +164,9 @@ impl WalletKey {
         WalletKey { secret, address: encode_address(crate::address::prefix(), key.lock()), key, lock_data }
     }
 
+    /// A key from its key line, `mldsa65:` and 64 hex characters.
     pub fn from_text(text: &str) -> Result<WalletKey, String> {
-        Ok(WalletKey::from_secret(parse_secret(text)?))
+        Ok(WalletKey::from_secret(*legacy::parse_key_line(text)?))
     }
 
     /// A key from the operating system's random number generator.
@@ -152,7 +181,7 @@ impl WalletKey {
         hex(&self.lock_data)
     }
 
-    /// The key line of the key file: `mldsa65:` and the seed in hex.
+    /// The key line of the key: `mldsa65:` and the seed in hex.
     pub fn secret_hex(&self) -> String {
         format!("{KEY_PREFIX}{}", hex(&self.secret))
     }
@@ -176,126 +205,217 @@ impl WalletKey {
     }
 }
 
-/// The keys of one key file, in file order. The first key is the default
-/// address and receives the change of a payment.
+/// A wallet: its keys in wallet order (receive keys, change keys, imported keys; the first is the default address
+/// and receives the change of a payment), and the whole v1 wallet behind them.
 pub struct Wallet {
     pub path: String,
     pub keys: Vec<WalletKey>,
-    /// Password of an encrypted key file; `save` encrypts again with it.
-    password: Option<String>,
+    /// The v1 wallet (labels, address book, multisig, settings, extra data of other programs: all kept).
+    data: WalletData,
+    /// The kind of file on disk; anything but v1 is backed up before the first write.
+    format: Format,
+    /// Password of the file; `save` seals the file again with it.
+    password: Option<Zeroizing<String>>,
+}
+
+/// A copy of the old file next to it, before the first v1 write: `<file>.v0-backup` (or `.v0-backup.1`, … when that
+/// exists). Returns the copy's path.
+fn backup(path: &Path) -> Result<PathBuf, WalletError> {
+    let mut name =
+        path.file_name().ok_or_else(|| WalletError::Io(format!("{}: not a file path", path.display())))?.to_os_string();
+    name.push(".v0-backup");
+    let mut candidate = path.with_file_name(&name);
+    let mut n = 1;
+    while candidate.exists() {
+        let mut numbered = name.clone();
+        numbered.push(format!(".{n}"));
+        candidate = path.with_file_name(numbered);
+        n += 1;
+    }
+    let bytes = fs::read(path)?;
+    let tmp = candidate.with_extension("tmp-backup");
+    replace_file(&candidate, &tmp, &bytes)?;
+    Ok(candidate)
 }
 
 impl Wallet {
+    /// A wallet with no keys and no password, on this process's network (it becomes a v1 file when saved).
     pub fn empty(path: impl Into<String>) -> Wallet {
-        Wallet { path: path.into(), keys: Vec::new(), password: None }
+        Wallet {
+            path: path.into(),
+            keys: Vec::new(),
+            data: WalletData::empty(current_network(), "", &now_rfc3339()),
+            format: Format::V1,
+            password: None,
+        }
     }
 
-    /// True when the key file at `path` is encrypted.
+    fn from_data(path: &Path, data: WalletData, format: Format, password: Option<&str>) -> Wallet {
+        let keys = data.keys().iter().map(|k| WalletKey::from_secret(k.seed)).collect();
+        Wallet {
+            path: path.display().to_string(),
+            keys,
+            data,
+            format,
+            password: password.map(|p| Zeroizing::new(p.to_string())),
+        }
+    }
+
+    /// True when the wallet file at `path` needs a password to open (every kind but plain key lines).
     pub fn is_encrypted(path: impl AsRef<Path>) -> Result<bool, WalletError> {
-        Ok(encryption::is_encrypted(&fs::read_to_string(path)?))
+        Ok(legacy::detect(&fs::read_to_string(path)?)?.needs_password())
     }
 
-    /// Reads a plain key file. An encrypted one is `WalletError::Encrypted`. A line that is not a 64-hex secret is an
-    /// error that names its 1-based line number.
+    /// The kind of wallet file at `path`.
+    pub fn format_of(path: impl AsRef<Path>) -> Result<Format, WalletError> {
+        Ok(legacy::detect(&fs::read_to_string(path)?)?)
+    }
+
+    fn read(path: &Path, password: Option<&str>) -> Result<Wallet, WalletError> {
+        let text = Zeroizing::new(fs::read_to_string(path)?);
+        let created = now_rfc3339();
+        let normalized = password.map(nb_keystore::nfkc);
+        let read = |bytes: Option<&[u8]>| {
+            let options =
+                ReadOptions { password: bytes, network: Some(current_network()), created: &created, policy: KdfPolicy::Production };
+            legacy::read_any(&text, &options)
+        };
+        // The NFKC form first (the protocol rules); then the password as typed, which older command-line files used.
+        let mut result = read(normalized.as_ref().map(|p| p.as_bytes()));
+        if matches!(result, Err(KeystoreError::Password))
+            && let (Some(raw), Some(nfkc)) = (password, &normalized)
+            && raw != nfkc.as_str()
+        {
+            result = read(Some(raw.as_bytes()));
+        }
+        let (data, format) = result.map_err(|e| match e {
+            KeystoreError::PasswordNeeded => WalletError::Encrypted,
+            other => WalletError::Keystore(other),
+        })?;
+        // A plain key-line file has no password to keep: the first write asks for one.
+        let password = if format.needs_password() { password } else { None };
+        Ok(Wallet::from_data(path, data, format, password))
+    }
+
+    /// Reads a wallet file that needs no password (plain key lines). Any other is `WalletError::Encrypted`. A line that
+    /// is not a key line is an error that names its 1-based line number.
     pub fn load(path: impl AsRef<Path>) -> Result<Wallet, WalletError> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path)?;
-        if encryption::is_encrypted(&text) {
-            return Err(WalletError::Encrypted);
-        }
-        Wallet::parse(path, &text, None)
+        Wallet::read(path.as_ref(), None)
     }
 
-    /// Reads a key file, plain or encrypted with `password`.
+    /// Reads a wallet file of any kind, with `password` when it has one.
     pub fn load_with_password(path: impl AsRef<Path>, password: &str) -> Result<Wallet, WalletError> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path)?;
-        if !encryption::is_encrypted(&text) {
-            return Wallet::parse(path, &text, None);
-        }
-        let plain = encryption::decrypt(&text, password).map_err(WalletError::Encryption)?;
-        Wallet::parse(path, &plain, Some(password.to_string()))
+        Wallet::read(path.as_ref(), Some(password))
     }
 
-    fn parse(path: &Path, text: &str, password: Option<String>) -> Result<Wallet, WalletError> {
-        let mut keys = Vec::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let key = WalletKey::from_text(line).map_err(|e| WalletError::Key(format!("line {}: {e}", n + 1)))?;
-            if keys.iter().any(|k: &WalletKey| k.lock_data == key.lock_data) {
-                continue;
-            }
-            keys.push(key);
-        }
-        Ok(Wallet { path: path.display().to_string(), keys, password })
-    }
-
-    /// Writes a new file with one generated key. Refuses to replace a file
-    /// that is not empty.
-    pub fn create(path: impl AsRef<Path>) -> Result<Wallet, WalletError> {
-        Wallet::create_with(path, None)
-    }
-
-    /// As `create`, with a file encrypted with `password`.
-    pub fn create_encrypted(path: impl AsRef<Path>, password: &str) -> Result<Wallet, WalletError> {
-        Wallet::create_with(path, Some(password.to_string()))
-    }
-
-    fn create_with(path: impl AsRef<Path>, password: Option<String>) -> Result<Wallet, WalletError> {
-        let path = path.as_ref();
+    fn create_from(path: &Path, data: WalletData, password: &str) -> Result<Wallet, WalletError> {
         if path.exists() && fs::metadata(path)?.len() > 0 {
             return Err(WalletError::Io(format!("{} already exists", path.display())));
         }
-        let wallet = Wallet { password, ..Wallet::empty(path.display().to_string()) };
-        let key = WalletKey::generate();
-        wallet.save_with(&[key])
+        let mut wallet = Wallet::from_data(path, data, Format::V1, Some(password));
+        wallet.save()?;
+        Ok(wallet)
     }
 
-    /// Encrypts the key file with `password`; later saves keep it encrypted.
+    /// Writes a new v1 wallet from a recovery phrase (and a passphrase, empty for none), encrypted with `password`.
+    /// `restore` derives `RESTORE_GAP` receive and change keys (the keys another wallet may have used), a new wallet
+    /// one receive key. Refuses to replace a file that is not empty.
+    pub fn create_from_phrase(
+        path: impl AsRef<Path>,
+        phrase: &str,
+        passphrase: &str,
+        password: &str,
+        restore: bool,
+    ) -> Result<Wallet, WalletError> {
+        let (receive, change) = if restore { (RESTORE_GAP, RESTORE_GAP) } else { (1, 0) };
+        let data = WalletData::from_phrase(
+            phrase,
+            nb_keystore::nfkc(passphrase).as_bytes(),
+            current_network(),
+            "",
+            &now_rfc3339(),
+            receive,
+            change,
+        )?;
+        Wallet::create_from(path.as_ref(), data, password)
+    }
+
+    /// A new phrase wallet from fresh random entropy, encrypted with `password` (the words are not shown: use
+    /// `nb_keystore::phrase` and `create_from_phrase` to show them).
+    pub fn create_encrypted(path: impl AsRef<Path>, password: &str) -> Result<Wallet, WalletError> {
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut entropy[..]);
+        let phrase = nb_keystore::phrase_from_entropy(&entropy);
+        Wallet::create_from_phrase(path, &phrase, "", password, false)
+    }
+
+    /// Sets the password and writes the wallet as an encrypted v1 file (a plain key-line file is backed up first).
     pub fn encrypt(&mut self, password: &str) -> Result<(), WalletError> {
-        self.password = Some(password.to_string());
+        self.password = Some(Zeroizing::new(password.to_string()));
         self.save()
     }
 
-    /// Writes `keys` to the key file atomically: a temporary file in the same directory (mode 0600 on Unix) is written
-    /// and synced, renamed over the key file, and the directory is synced, so a crash leaves the old file or the new
-    /// one, never a truncated one. The key file has mode 0600 afterwards.
-    fn write_keys(&self, keys: &[WalletKey]) -> Result<(), WalletError> {
-        let mut text =
-            String::from("# NeuralBlock wallet: one ML-DSA-65 key per line (mldsa65: and the 64-hex seed)\n");
-        for key in keys {
-            text.push_str(&key.secret_hex());
-            text.push('\n');
+    /// The kind of file the wallet was read from (`Format::V1` once written).
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Whether the wallet has a password to write with.
+    pub fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+
+    /// Sets the password the next write uses.
+    pub fn set_password(&mut self, password: &str) {
+        self.password = Some(Zeroizing::new(password.to_string()));
+    }
+
+    /// The v1 wallet behind the keys.
+    pub fn data(&self) -> &WalletData {
+        &self.data
+    }
+
+    /// Derives the next receive key of a phrase wallet and adds it to the keys (write with `save`).
+    pub fn new_address(&mut self) -> Result<&WalletKey, WalletError> {
+        let seed = self.data.derive_next(CHAIN_RECEIVE)?;
+        let key = WalletKey::from_secret(*seed);
+        // Keys stay in wallet order: the new receive key goes after the other receive keys.
+        let at = (self.data.next_receive as usize - 1).min(self.keys.len());
+        self.keys.insert(at, key);
+        Ok(&self.keys[at])
+    }
+
+    /// Writes the wallet as an encrypted `.neuwallet` v1 file, atomically: a temporary file in the same directory
+    /// (mode 0600 on Unix) is written and synced, renamed over the wallet file, and the directory is synced, so a crash
+    /// leaves the old file or the new one. A file of an older kind is first copied next to it (`.v0-backup`). Keys
+    /// added to `keys` are recorded as imported keys; every other part of the wallet is written back unchanged.
+    pub fn save(&mut self) -> Result<(), WalletError> {
+        let password = self.password.clone().ok_or(WalletError::NeedsPassword)?;
+        let known: Vec<[u8; 32]> = self.data.keys().iter().map(|k| k.seed).collect();
+        for key in self.keys.iter().filter(|k| !known.contains(&k.secret)) {
+            self.data.import(key.secret, "")?;
         }
-        if let Some(password) = &self.password {
-            text = encryption::encrypt(&text, password);
+        let path = PathBuf::from(&self.path);
+        if self.format != Format::V1 && path.exists() {
+            let copy = backup(&path)?;
+            eprintln!("nb-wallet: the {} file is kept as {}", self.format.name(), copy.display());
         }
-        let path = Path::new(&self.path);
+        let mut salt = [0u8; 16];
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut salt);
+        OsRng.fill_bytes(&mut nonce);
+        let text =
+            nb_keystore::seal(&self.data, nb_keystore::nfkc(&password).as_bytes(), KdfParams::DEFAULT, salt, nonce, KdfPolicy::Production)?;
         let name = path.file_name().ok_or_else(|| WalletError::Io(format!("{}: not a file path", self.path)))?;
         let mut tmp_name = name.to_os_string();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
-        if let Err(e) = replace_file(path, &tmp, text.as_bytes()) {
+        if let Err(e) = replace_file(&path, &tmp, text.as_bytes()) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        self.format = Format::V1;
         Ok(())
-    }
-
-    fn save_with(&self, keys: &[WalletKey]) -> Result<Wallet, WalletError> {
-        self.write_keys(keys)?;
-        Ok(Wallet {
-            path: self.path.clone(),
-            keys: keys.iter().map(|k| WalletKey::from_secret(k.secret)).collect(),
-            password: self.password.clone(),
-        })
-    }
-
-    pub fn save(&self) -> Result<(), WalletError> {
-        self.write_keys(&self.keys)
     }
 
     pub fn key_for_lock(&self, lock: &[u8; 32]) -> Option<&WalletKey> {
@@ -707,11 +827,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wallet.txt");
-        let wallet = Wallet::create(&path).unwrap();
+        let wallet = Wallet::create_encrypted(&path, "pw").unwrap();
         assert_eq!(wallet.keys.len(), 1);
-        let loaded = Wallet::load(&path).unwrap();
+        let loaded = Wallet::load_with_password(&path, "pw").unwrap();
         assert_eq!(loaded.keys[0].lock_data, wallet.keys[0].lock_data);
-        assert!(Wallet::create(&path).is_err());
+        assert!(Wallet::create_encrypted(&path, "pw").is_err());
 
         let recipient = WalletKey::from_secret([3u8; 32]);
         let owned = OwnedUtxo {

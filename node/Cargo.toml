@@ -3,7 +3,7 @@
 # (pow/ref), the only copy of that code. nb-codec, nb-block and nb-difficulty
 # are consensus primitives; nb-chain holds the rules and builds on them.
 [workspace]
-members = ["crates/nb-codec", "crates/nb-block", "crates/nb-difficulty", "crates/nb-pow", "crates/nb-tx", "crates/nb-wasm", "crates/nb-chain", "crates/nb-work", "crates/nb-store", "crates/nb-json", "crates/nb-wallet", "crates/nb-node", "crates/nb-seeder", "crates/nb-cpuminer", "crates/nb-gpuminer", "crates/nb-infer"]
+members = ["crates/nb-codec", "crates/nb-block", "crates/nb-difficulty", "crates/nb-pow", "crates/nb-tx", "crates/nb-keystore", "crates/nb-wasm", "crates/nb-chain", "crates/nb-work", "crates/nb-store", "crates/nb-json", "crates/nb-wallet", "crates/nb-node", "crates/nb-seeder", "crates/nb-cpuminer", "crates/nb-gpuminer", "crates/nb-infer"]
 resolver = "3"
 
 # Shared by all member crates.

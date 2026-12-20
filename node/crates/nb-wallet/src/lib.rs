@@ -1,5 +1,5 @@
 // Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
-//! Library of the `nb-wallet` command: ML-DSA-65 (post-quantum) keys in a text file, `neu1q...`
+//! Library of the `nb-wallet` command: ML-DSA-65 (post-quantum) keys in a `.neuwallet` file (`nb-keystore`), `neu1q...`
 //! addresses, a read of the node's unspent outputs for the wallet keys, largest-first coin
 //! selection and transaction signing.
 //!
@@ -12,7 +12,6 @@
 
 pub mod address;
 pub mod display;
-pub mod encryption;
 pub mod multisig;
 pub mod payment;
 pub mod rpc;

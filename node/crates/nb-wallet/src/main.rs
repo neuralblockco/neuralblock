@@ -5,11 +5,15 @@
 //! `--wallet` and `--rpc` come before the command. An error prints
 //! `nb-wallet: <error>` on stderr and exits with status 1.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+use nb_keystore::legacy::Format;
 use nb_wallet::display::{Look, Row};
 use nb_wallet::wallet::WalletKey;
 use nb_wallet::{Wallet, decode_address, format_amount, parse_amount, pay, scan};
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,9 +30,14 @@ fn usage() -> String {
     "usage: nb-wallet [--testnet | --regtest] [--wallet FILE] [--rpc URL] [--rpc-cookie FILE] COMMAND\n\
      \n\
      commands:\n\
-       new                 create a wallet with one new key, encrypted with a password\n\
-       encrypt             encrypt a plain wallet file with a password\n\
+       new [--passphrase]  create a wallet from a new 24-word recovery phrase (shown once), encrypted with a\n\
+                           password; --passphrase adds a passphrase to the phrase\n\
+       restore [--passphrase]  rebuild a wallet from its 24 words (20 receive and 20 change keys)\n\
        import SECRET       add a key (mldsa65:<64 hex>, or the 64 hex alone) to the wallet\n\
+       new-address         derive the next receive address of a phrase wallet\n\
+       upgrade             rewrite an older wallet file (key lines, nb-wallet-encrypted, web or treasury vault)\n\
+                           as .neuwallet v1, keeping a backup copy of the old file\n\
+       encrypt             write a plain key-line file as an encrypted .neuwallet file\n\
        list                print the addresses\n\
        address             print the first address\n\
        lock                print the lock of the first key, for nb-node --miner-lock\n\
@@ -50,9 +59,11 @@ fn usage() -> String {
        model               the size, training and level of the chain's model\n\
      \n\
      networks: mainnet by default; --testnet or --regtest (address prefix tneu or rneu, node port 17352 or 27352)\n\
-     files: wallets .neuwallet, multisig descriptors .neutreasury, pending payments .neupay\n\
+     files: wallets .neuwallet (v1, the protocol rules; older wallet files are read and upgraded on the next write,\n\
+            after a backup copy), multisig descriptors .neutreasury, pending payments .neupay\n\
      defaults: --wallet wallet.neuwallet (or an existing wallet.txt) --rpc http://127.0.0.1:7352 (17352 testnet, 27352 regtest)\n\
-     The password is asked on the terminal, or read from NB_WALLET_PASSWORD."
+     The password is asked on the terminal, or read from NB_WALLET_PASSWORD; restore reads the words from\n\
+     NB_WALLET_PHRASE and a passphrase from NB_WALLET_PASSPHRASE when they are set."
         .to_string()
 }
 
@@ -82,26 +93,85 @@ fn open(path: &Path) -> Result<Wallet, String> {
     Wallet::load_with_password(path, &password).map_err(|e| e.to_string())
 }
 
-/// A new password, typed twice. Empty means no encryption when `allow_empty`.
-fn new_password(allow_empty: bool) -> Result<Option<String>, String> {
-    let password = match std::env::var(PASSWORD_ENV) {
+/// A secret typed twice on the terminal, or read from `env`. The wallet file takes the UTF-8 of the NFKC form of a
+/// password or passphrase; the wallet library normalises it (`nb_keystore::nfkc`), as the web and desktop wallets do.
+fn new_secret(env: &str, what: &str, allow_empty: bool) -> Result<Zeroizing<String>, String> {
+    let secret = Zeroizing::new(match std::env::var(env) {
         Ok(p) => p,
         Err(_) => {
-            let hint = if allow_empty { " (empty: no encryption)" } else { "" };
-            let first = rpassword::prompt_password(format!("new wallet password{hint}: "))
-                .map_err(|e| format!("password: {e}"))?;
-            let again = rpassword::prompt_password("again: ").map_err(|e| format!("password: {e}"))?;
+            let first = Zeroizing::new(
+                rpassword::prompt_password(format!("new {what}: ")).map_err(|e| format!("{what}: {e}"))?,
+            );
+            let again = Zeroizing::new(rpassword::prompt_password("again: ").map_err(|e| format!("{what}: {e}"))?);
             if first != again {
-                return Err("the two passwords differ".into());
+                return Err(format!("the two {what}s differ"));
             }
-            first
+            first.to_string()
         }
-    };
-    match (password.is_empty(), allow_empty) {
-        (false, _) => Ok(Some(password)),
-        (true, true) => Ok(None),
-        (true, false) => Err("the password is empty".into()),
+    });
+    if secret.is_empty() && !allow_empty {
+        return Err(format!("the {what} is empty"));
     }
+    Ok(secret)
+}
+
+/// The password of a new wallet file.
+fn new_password() -> Result<Zeroizing<String>, String> {
+    new_secret(PASSWORD_ENV, "wallet password", false)
+}
+
+/// The passphrase of `new --passphrase` / `restore --passphrase`, or none.
+fn passphrase(flag: bool) -> Result<Zeroizing<String>, String> {
+    if !flag {
+        return Ok(Zeroizing::new(String::new()));
+    }
+    new_secret("NB_WALLET_PASSPHRASE", "passphrase", false)
+}
+
+/// Whether a person is at the terminal (no password from the environment, standard input a terminal).
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::env::var_os(PASSWORD_ENV).is_none()
+}
+
+/// Shows the new phrase once and, at a terminal, asks for three of its words back before anything is written.
+fn show_phrase(phrase: &str) -> Result<(), String> {
+    let words: Vec<&str> = phrase.split(' ').collect();
+    if !interactive() {
+        println!("recovery phrase {phrase}");
+        return Ok(());
+    }
+    println!("Your recovery phrase. Write the 24 words down, in order, and keep them offline:");
+    for (i, row) in words.chunks(4).enumerate() {
+        let cells: Vec<String> = row.iter().enumerate().map(|(k, w)| format!("{:>2}. {w:<9}", 4 * i + k + 1)).collect();
+        println!("  {}", cells.join(" "));
+    }
+    println!("Anyone with these words can spend the wallet's coins. They are not shown again.");
+    let mut line = String::new();
+    print!("Press Enter once they are written down. ");
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    // Clear the words from the screen (ANSI), then check three of them.
+    print!("\x1b[2J\x1b[H");
+    let mut pick = [0u8; 3];
+    OsRng.fill_bytes(&mut pick);
+    let mut positions: Vec<usize> = Vec::new();
+    for b in pick {
+        let mut p = b as usize % 24;
+        while positions.contains(&p) {
+            p = (p + 1) % 24;
+        }
+        positions.push(p);
+    }
+    positions.sort_unstable();
+    for p in positions {
+        let typed = Zeroizing::new(
+            rpassword::prompt_password(format!("word {}: ", p + 1)).map_err(|e| format!("confirmation: {e}"))?,
+        );
+        if typed.trim().to_ascii_lowercase() != words[p] {
+            return Err("that word does not match: nothing was written; run new again".into());
+        }
+    }
+    Ok(())
 }
 
 /// The network a command works on: its address prefix and the node's default RPC port.
@@ -211,34 +281,78 @@ fn run(args: &[String]) -> Result<(), String> {
     let rpc_url = rpc_url.unwrap_or_else(|| format!("http://127.0.0.1:{}", network.rpc_port()));
     let command = args.get(i).map(String::as_str).unwrap_or("");
     match command {
-        "new" => {
-            let wallet = match new_password(true)? {
-                Some(password) => Wallet::create_encrypted(&wallet_path, &password),
-                None => Wallet::create(&wallet_path),
+        "new" | "restore" => {
+            let restore = command == "restore";
+            let options = &args[(i + 1).min(args.len())..];
+            if let Some(other) = options.iter().find(|a| *a != "--passphrase") {
+                return Err(format!("unknown option {other}"));
             }
-            .map_err(|e| e.to_string())?;
-            let addresses: Vec<String> = wallet.keys.iter().map(|k| k.address.clone()).collect();
-            print!("{}", Look::detect().created(&wallet.path, &addresses));
+            if std::fs::metadata(&wallet_path).map(|m| m.len()).unwrap_or(0) > 0 {
+                return Err(format!("{} already exists", wallet_path.display()));
+            }
+            let phrase = if restore {
+                let typed = Zeroizing::new(match std::env::var("NB_WALLET_PHRASE") {
+                    Ok(p) => p,
+                    Err(_) => rpassword::prompt_password("recovery phrase (24 words): ")
+                        .map_err(|e| format!("phrase: {e}"))?,
+                });
+                nb_keystore::phrase::normalize_phrase(&typed).map_err(|e| e.to_string())?
+            } else {
+                let mut entropy = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut entropy[..]);
+                nb_keystore::phrase_from_entropy(&entropy)
+            };
+            let passphrase = passphrase(!options.is_empty())?;
+            let password = new_password()?;
+            if !restore {
+                show_phrase(&phrase)?;
+            }
+            let wallet = Wallet::create_from_phrase(&wallet_path, &phrase, &passphrase, &password, restore)
+                .map_err(|e| e.to_string())?;
+            let first: Vec<String> = wallet.keys.iter().take(1).map(|k| k.address.clone()).collect();
+            print!("{}", Look::detect().created(&wallet.path, &first));
+            if restore {
+                let data = wallet.data();
+                println!("keys    {} receive and {} change keys derived", data.next_receive, data.next_change);
+            }
             Ok(())
         }
-        "encrypt" => {
-            if Wallet::is_encrypted(&wallet_path).map_err(|e| e.to_string())? {
-                return Err("the wallet is already encrypted".into());
+        "encrypt" | "upgrade" => {
+            let format = Wallet::format_of(&wallet_path).map_err(|e| e.to_string())?;
+            if format == Format::V1 {
+                return Err(format!("{} is already a .neuwallet v1 file", wallet_path.display()));
             }
-            let mut wallet = Wallet::load(&wallet_path).map_err(|e| e.to_string())?;
-            let password = new_password(false)?.expect("a password");
-            wallet.encrypt(&password).map_err(|e| e.to_string())?;
-            println!("encrypted {}", wallet.path);
+            if command == "encrypt" && format != Format::KeyLines {
+                return Err(format!("the wallet is already encrypted ({}): use upgrade", format.name()));
+            }
+            let mut wallet = open(&wallet_path)?;
+            // A plain key-line file gets a new password; an encrypted one keeps the password it was opened with.
+            if !wallet.has_password() {
+                wallet.set_password(&new_password()?);
+            }
+            wallet.save().map_err(|e| e.to_string())?;
+            println!("{} is now a .neuwallet v1 file (it was {})", wallet.path, format.name());
+            Ok(())
+        }
+        "new-address" => {
+            let mut wallet = open(&wallet_path)?;
+            let address = wallet.new_address().map_err(|e| e.to_string())?.address.clone();
+            if !wallet.has_password() {
+                wallet.set_password(&new_password()?);
+            }
+            wallet.save().map_err(|e| e.to_string())?;
+            println!("address {address}");
             Ok(())
         }
         "import" => {
             let secret = args.get(i + 1).ok_or("import needs a key: mldsa65:<64 hex>")?;
-            let line = if secret.starts_with(nb_wallet::wallet::KEY_PREFIX) {
+            let line = Zeroizing::new(if secret.starts_with(nb_wallet::wallet::KEY_PREFIX) {
                 secret.clone()
             } else {
                 format!("{}{secret}", nb_wallet::wallet::KEY_PREFIX)
-            };
+            });
             let key = WalletKey::from_text(&line).map_err(|e| e.to_string())?;
+            let address = key.address.clone();
             let mut wallet = if wallet_path.exists() {
                 open(&wallet_path)?
             } else {
@@ -246,9 +360,12 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             if wallet.key_for_lock(&key.lock_data).is_none() {
                 wallet.keys.push(key);
+                if !wallet.has_password() {
+                    wallet.set_password(&new_password()?);
+                }
                 wallet.save().map_err(|e| e.to_string())?;
             }
-            println!("address {}", wallet.keys.last().expect("one key").address);
+            println!("address {address}");
             Ok(())
         }
         "list" => {

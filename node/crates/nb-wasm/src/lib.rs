@@ -14,8 +14,13 @@
 //! the caller supplies them from `crypto.getRandomValues`. Seeds stay in the caller's memory only for the call.
 //!
 //! The safe functions (`key_from_seed`, `build_tx`, …) are the API; the `extern "C"` shims only move bytes.
+//!
+//! The `wallet` module adds the `.neuwallet` file and the 24-word recovery phrase from `nb-keystore` (interface
+//! version 3), so the web and desktop wallets read and write exactly the files the command-line wallet does.
 
 use std::cell::RefCell;
+
+use zeroize::Zeroize;
 
 use nb_tx::address::{decode_address, encode_address};
 use nb_tx::tx::{
@@ -233,6 +238,8 @@ pub fn check_witness(tx: &[u8], chain_id: &[u8], index: u32, spent: &[u8]) -> Re
     Ok(Vec::new())
 }
 
+pub mod wallet;
+
 // ---- C ABI shims -------------------------------------------------------------------------------------------------
 
 thread_local! {
@@ -244,8 +251,19 @@ fn finish(r: Result<Vec<u8>, String>) -> u32 {
         Ok(b) => (0, b),
         Err(e) => (1, e.into_bytes()),
     };
-    OUT.with(|o| *o.borrow_mut() = bytes);
+    OUT.with(|o| {
+        let mut out = o.borrow_mut();
+        // The previous output may hold a secret (a seed, a payload): it is wiped before it is replaced.
+        out.zeroize();
+        *out = bytes;
+    });
     status
+}
+
+/// Wipes the output of the last call (call it once a secret output was read).
+#[unsafe(no_mangle)]
+pub extern "C" fn nb_out_wipe() {
+    OUT.with(|o| o.borrow_mut().zeroize());
 }
 
 /// A slice of the caller's buffer.
@@ -303,7 +321,7 @@ pub extern "C" fn nb_out_len() -> usize {
 /// The interface version of this module (bumped when a function changes).
 #[unsafe(no_mangle)]
 pub extern "C" fn nb_version() -> u32 {
-    2
+    3
 }
 
 /// `key_from_seed`.
@@ -645,6 +663,6 @@ mod tests {
             assert!(err.contains("32 bytes"));
             nb_free(p, 32);
         }
-        assert_eq!(nb_version(), 2);
+        assert_eq!(nb_version(), 3);
     }
 }
