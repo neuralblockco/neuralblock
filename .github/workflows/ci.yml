@@ -109,6 +109,13 @@ jobs:
           [ "${h:-0}" -ge $((H1 + 2)) ] || { docker logs lone-miner | tail -60; exit 1; }
       - name: The GPU image builds and starts
         run: |
+          # The CUDA development image needs several GB: free the runner's disk first (the regtest containers and
+          # images are done; the runner's preinstalled .NET, Android, Haskell and CodeQL are not used here).
+          docker rm -f lone-miner 2>/dev/null || true
+          docker compose --profile cpu down -v
+          docker system prune -af >/dev/null
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
           docker build -f Dockerfile.cuda --target miner-gpu --build-arg NB_CUDA_ARCHS=86 -t nb-miner-gpu:ci .
           out=$(docker run --rm nb-miner-gpu:ci --selftest 2>&1 || true); echo "$out" | tail -5
           echo "$out" | grep -qi "cuda" || { echo "the GPU miner did not start"; exit 1; }
