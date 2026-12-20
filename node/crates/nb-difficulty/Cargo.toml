@@ -1,0 +1,12 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-difficulty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-block = { path = "../nb-block" }
+
+[lints]
+workspace = true

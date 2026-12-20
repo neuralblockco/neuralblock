@@ -1,0 +1,16 @@
+[package]
+name = "nb-wasm"
+description = "NeuralBlock's wallet core for WebAssembly: keys, addresses, transactions, sighashes, ML-DSA-65 signatures and multisig witnesses from nb-tx, behind a dependency-free C ABI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# cdylib: the .wasm module (wasm32-unknown-unknown); rlib: the host tests and other Rust users.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nb-tx = { path = "../nb-tx" }
+
+[lints]
+workspace = true

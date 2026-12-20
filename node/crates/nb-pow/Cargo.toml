@@ -1,0 +1,25 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-pow"
+description = "NeuralHash for the NeuralBlock node: the pinned C reference from pow/ref, linked in."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The device path of pow/cuda and the `cuda` module (devices, self-test, resident models, batched workspaces, the
+# second-path re-check and the reference auditor). `cuda` compiles it with nvcc (CUDA 12.8 or 12.9; NB_CUDA_ARCHS
+# lists the SASS targets, default "61 75 80 86 89 90 100 120", plus PTX of the last; NB_CUDA_S6=0 leaves the S6
+# vectors out of the start-up self-test in dev builds only; release builds always check them). `cuda-emu` compiles the same sources as plain C++ on the host (one emulated
+# device with both kernel paths; slow, for tests on machines without a GPU).
+cuda = []
+cuda-emu = []
+
+[dependencies]
+blake3 = "1"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

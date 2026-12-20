@@ -1,0 +1,20 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-chain"
+description = "Chain state of the NeuralBlock node: blocks, shares, transactions, the UTXO set, the model state and reorganisations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-block = { path = "../nb-block" }
+nb-codec = { path = "../nb-codec" }
+nb-difficulty = { path = "../nb-difficulty" }
+nb-pow = { path = "../nb-pow" }
+nb-tx = { path = "../nb-tx" }
+blake3 = "1"
+# ML-DSA-65 (FIPS 204), pure Rust: the post-quantum lock type 3
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Replay of listed shares on a CUDA device (`--gpu N`), through nb-pow's device path (nvcc at build time).
+cuda = ["nb-pow/cuda"]
+
+[dependencies]
+nb-infer = { path = "../nb-infer" }
+nb-block = { path = "../nb-block" }
+nb-difficulty = { path = "../nb-difficulty" }
+nb-pow = { path = "../nb-pow" }
+nb-chain = { path = "../nb-chain" }
+nb-work = { path = "../nb-work" }
+nb-store = { path = "../nb-store" }
+nb-codec = { path = "../nb-codec" }
+nb-json = { path = "../nb-json" }
+blake3 = "1"
+
+[lints]
+workspace = true

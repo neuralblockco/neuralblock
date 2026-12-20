@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+# Container image of the NeuralBlock GPU miner (NVIDIA).
+#
+#   docker build -f Dockerfile.cuda --target miner-gpu -t nb-miner-gpu .        # the miner
+#   docker build -f Dockerfile.cuda --target node-gpu -t nb-node-gpu .          # a full node: nb-node with --gpu replay
+#   docker run --rm --gpus all nb-miner-gpu --selftest
+#
+# The miner runs on every NVIDIA GPU from Pascal (sm_61) on; each device is self-tested against the reference at start
+# and refused on any mismatch. NB_CUDA_ARCHS sets the SASS targets (PTX for the newest one is included for later GPUs).
+# The host needs an NVIDIA driver for CUDA 12.9 and the NVIDIA Container Toolkit. The CUDA runtime is linked statically,
+# so the runtime image carries no toolkit.
+
+# TODO: pin both CUDA images by digest (the digests are not recorded in the repository yet).
+ARG CUDA_DEVEL=nvidia/cuda:12.9.1-devel-ubuntu22.04
+ARG CUDA_BASE=nvidia/cuda:12.9.1-base-ubuntu22.04
+
+FROM ${CUDA_DEVEL} AS build
+ARG NB_CUDA_ARCHS="61 75 80 86 89 90 100 120"
+ENV NB_CUDA_ARCHS=${NB_CUDA_ARCHS} PATH=/root/.cargo/bin:${PATH}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates build-essential clang pkg-config \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+WORKDIR /src
+COPY vectors vectors
+COPY params params
+COPY pow pow
+COPY scripts/gpu/embed_vectors.py scripts/gpu/embed_vectors.py
+COPY node node
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/node/target \
+    cd node && cargo build --release --locked -p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpuminer/cuda \
+ && install -d /out && cp target/release/nb-miner-gpu target/release/nb-node /out/
+
+FROM ${CUDA_BASE} AS miner-gpu
+RUN groupadd --system --gid 10001 nb \
+ && useradd --system --uid 10001 --gid nb --home-dir /data --shell /usr/sbin/nologin nb \
+ && install -d -o nb -g nb /data
+LABEL org.opencontainers.image.title="nb-miner-gpu" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=build /out/nb-miner-gpu /usr/local/bin/
+USER nb:nb
+WORKDIR /data
+ENTRYPOINT ["nb-miner-gpu"]
+CMD ["--node", "127.0.0.1:7351", "--data", "/data/lanes", "--plain"]
+
+# A full node: replays every listed share on the GPU (`--gpu 0`). Name the target (miner-gpu or node-gpu) when building.
+FROM ${CUDA_BASE} AS node-gpu
+RUN groupadd --system --gid 10001 nb \
+ && useradd --system --uid 10001 --gid nb --home-dir /data --shell /usr/sbin/nologin nb \
+ && install -d -o nb -g nb /data
+LABEL org.opencontainers.image.title="nb-node-gpu" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=build /out/nb-node /usr/local/bin/
+USER nb:nb
+WORKDIR /data
+EXPOSE 7350 7351 7352
+ENTRYPOINT ["nb-node"]
+CMD ["--run", "--datadir", "/data", "--gpu", "0"]

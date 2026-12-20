@@ -1,0 +1,4 @@
+# Windows builds use the GNU target (MinGW-w64 GCC: the consensus C needs __int128). The binaries are linked
+# statically (C runtime, libgcc, winpthreads), so they run without MinGW DLLs installed.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]

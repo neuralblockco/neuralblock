@@ -1,0 +1,178 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.99.1
+      - name: C reference build
+        run: |
+          for f in neuralhash chacha8 blake3_min; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -Ipow/ref -c pow/ref/$f.c -o /tmp/$f.o
+          done
+      - name: Python environment
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet numpy
+      - name: NeuralHash vectors, C reference and independent Python oracle
+        run: PATH=/tmp/venv/bin:$PATH CC=gcc bash pow/tests/check_neuralhash_vectors.sh
+      - name: ASERT vectors regenerate from the Python reference
+        run: |
+          python3 node/validators/asert_reference.py reference | cmp - node/vectors/asert_reference_runs.txt
+          python3 node/validators/asert_reference.py s60 | cmp - node/vectors/asert_s60_h600.txt
+      - name: Rust formatting
+        run: cargo fmt --manifest-path node/Cargo.toml --all --check
+      - name: Clippy, warnings as errors
+        run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Node tests
+        run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
+      - name: Node self tests
+        run: |
+          for t in --selftest --neuralhash-selftest --chain-selftest --work-selftest; do
+            cargo run --locked --release --quiet --manifest-path node/Cargo.toml --bin nb-node -- $t
+          done
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compose file
+        run: NB_MINER_ADDRESS=neu1example docker compose config --quiet
+      - name: Node and CPU miner images
+        run: |
+          docker build --target node -t nb-node:ci .
+          docker build --target miner-cpu -t nb-miner-cpu:ci .
+      - name: The node image runs as an unprivileged user and passes its self tests
+        run: |
+          test "$(docker run --rm --entrypoint id nb-node:ci -u)" = 10001
+          for t in --selftest --neuralhash-selftest --chain-selftest --work-selftest; do
+            docker run --rm nb-node:ci nb-node $t
+          done
+      - name: Mainnet refuses to start before its data tree is pinned
+        run: |
+          if docker run --rm -e NB_MINER_ADDRESS=neu1example nb-node:ci; then
+            echo "mainnet started without a pinned data tree"; exit 1
+          fi
+
+  cuda-emulation:
+    # The CUDA kernels compiled as host C++ (no GPU): units and every pinned vector on both kernel paths and each
+    # emulated architecture class, plus the undefined-behaviour build of the units.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - name: Emulation build, zero warnings
+        run: |
+          NBG_S6=0 CC=clang CXX=clang++ bash pow/cuda/build.sh emu 2>&1 | tee /tmp/emu.log
+          ! grep -E "warning|error" /tmp/emu.log
+      - name: Units
+        run: cd build/cuda && NBG_UNITS_QUICK=1 ./test_emu units
+      - name: Pinned vectors on every class and path
+        run: |
+          cd build/cuda
+          for ac in 0 1; do for k in tc dp4a; do NBG_EMU_AC=$ac NBG_KERNEL=$k ./test_emu vectors all; done; done
+          NBG_EMU_AC=2 NBG_KERNEL=dp4a ./test_emu vectors all
+      - name: Undefined-behaviour build, units
+        run: |
+          NBG_S6=0 CC=clang CXX=clang++ bash pow/cuda/build.sh ubsan
+          cd build/cuda && NBG_UNITS_QUICK=1 ./test_ubsan units
+
+  release-cuda:
+    # The GPU builds for Linux x86_64: the full node (nb-node with --gpu replay) and nb-miner-gpu, compiled with nvcc for
+    # every supported class (sm_61 to sm_120). No GPU on the runner: compiling needs none, and every binary self-tests
+    # its devices against the reference at start. Windows GPU users run these in WSL2.
+    needs: checks
+    # Ubuntu 22.04: supported by CUDA 12.9 (newer glibc headers clash with its math headers), and its older glibc
+    # makes binaries that run on more Linux systems
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CUDA toolkit 12.9 (compiler and static runtime only)
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9
+          echo /usr/local/cuda-12.9/bin >> "$GITHUB_PATH"
+          echo CUDA_PATH=/usr/local/cuda-12.9 >> "$GITHUB_ENV"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Release build (CUDA)
+        run: |
+          nvcc --version | tail -1
+          NB_CARGO_ARGS="-p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpuminer/cuda" bash scripts/release-build.sh
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          cp node/target/release/nb-node node/target/release/nb-miner-gpu dist/
+          ls -la dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neuralblock-linux-x86_64-cuda
+          path: dist/
+          retention-days: 14
+
+  release-binaries:
+    # Node, wallet and CPU miner for every desktop platform, as downloadable artifacts of each run.
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: macos-latest, name: macos-arm64 }
+          # Windows is cross-built on Linux with MinGW-w64 GCC (the consensus C needs __int128 and POSIX threads)
+          - { os: ubuntu-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: MinGW-w64 cross toolchain (Windows build)
+        if: matrix.name == 'windows-x86_64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          rustup target add x86_64-pc-windows-gnu
+          {
+            echo NB_TARGET=x86_64-pc-windows-gnu
+            echo CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix
+            echo CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix
+            echo AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+            echo CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix
+          } >> "$GITHUB_ENV"
+      - name: Release build
+        shell: bash
+        run: bash scripts/release-build.sh
+      - name: Collect binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          rel=node/target/${NB_TARGET:+$NB_TARGET/}release
+          for b in nb-node nb-wallet nb-miner-cpu; do
+            for f in $rel/$b $rel/$b.exe; do [ -f "$f" ] && cp "$f" dist/; done
+          done
+          ls -la dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neuralblock-${{ matrix.name }}
+          path: dist/
+          retention-days: 14

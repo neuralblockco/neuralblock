@@ -1,0 +1,13 @@
+[package]
+name = "nb-infer"
+description = "Non-consensus inference with the chain's model: generation, tokenizer, model statistics and the evaluation level."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-pow = { path = "../nb-pow" }
+blake3 = "1"
+
+[lints]
+workspace = true

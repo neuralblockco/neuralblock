@@ -1,0 +1,26 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-wallet"
+description = "Command-line wallet for NeuralBlock (NEU): keys, addresses, coin selection and signing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nb-wallet"
+path = "src/main.rs"
+
+[dependencies]
+nb-chain = { path = "../nb-chain" }
+nb-json = { path = "../nb-json" }
+blake3 = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+rpassword = "7"
+
+[dev-dependencies]
+nb-node = { path = "../nb-node" }
+
+[lints]
+workspace = true
