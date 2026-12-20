@@ -11,9 +11,7 @@ use crate::block::{Block, ShareRecord};
 use crate::demo;
 use crate::history::{HistNode, History, prove, verify};
 use crate::model::ProofError;
-use crate::params::{
-    COINBASE_MATURITY, FIRST_EPOCH_BLOCKS, FIRST_REWARD, share_target, subsidy, treasury,
-};
+use crate::params::{COINBASE_MATURITY, FIRST_EPOCH_BLOCKS, FIRST_REWARD, share_target, subsidy, treasury};
 use crate::state::{ChainError, ChainState, OutPoint};
 use crate::tx::{
     LOCK_MLDSA65, LOCK_MLDSA65_MULTISIG, MLDSA65_PK_BYTES, MULTISIG_MAX_KEYS, MULTISIG_MAX_SIGS, MlDsa65Key,

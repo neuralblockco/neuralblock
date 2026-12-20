@@ -195,7 +195,11 @@ fn a_ledger_node_follows_a_four_block_reorganisation() {
         assert!(matches!(a.accept_block(b.clone()), Ok(BlockOutcome::Connected { .. })));
         assert!(wait_for(|| l.tip_id() == b.id(), 120), "the ledger node stopped after the reorganisation");
     }
-    assert_eq!(l.tip_state().model.weights_root(), a.tip_state().model.weights_root(), "the ledger node's model is the full node's");
+    assert_eq!(
+        l.tip_state().model.weights_root(),
+        a.tip_state().model.weights_root(),
+        "the ledger node's model is the full node's"
+    );
     drop((a, l));
     for d in [dir_a, dir_l] {
         let _ = std::fs::remove_dir_all(d);

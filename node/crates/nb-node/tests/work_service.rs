@@ -67,7 +67,11 @@ fn read_job_arrived(stream: &mut TcpStream, buf: &mut Vec<u8>) -> (Job, Arrived)
                     a.how = Some(msg_type);
                 }
             }
-            if kind == MSG_BIND_BEGIN { a.bind_bytes += 5 + payload.len() } else { a.model_bytes += 5 + payload.len() }
+            if kind == MSG_BIND_BEGIN {
+                a.bind_bytes += 5 + payload.len()
+            } else {
+                a.model_bytes += 5 + payload.len()
+            }
             let taken = CHANNEL.with(|c| c.borrow_mut().take(msg_type, &payload)).expect("a model-channel frame");
             assert!(!matches!(taken, Taken::DeltaUnusable { .. }), "a coded update that does not apply: {taken:?}");
             continue;

@@ -276,8 +276,12 @@ impl Wallet {
         let created = now_rfc3339();
         let normalized = password.map(nb_keystore::nfkc);
         let read = |bytes: Option<&[u8]>| {
-            let options =
-                ReadOptions { password: bytes, network: Some(current_network()), created: &created, policy: KdfPolicy::Production };
+            let options = ReadOptions {
+                password: bytes,
+                network: Some(current_network()),
+                created: &created,
+                policy: KdfPolicy::Production,
+            };
             legacy::read_any(&text, &options)
         };
         // The NFKC form first (the protocol rules); then the password as typed, which older command-line files used.
@@ -404,8 +408,14 @@ impl Wallet {
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut salt);
         OsRng.fill_bytes(&mut nonce);
-        let text =
-            nb_keystore::seal(&self.data, nb_keystore::nfkc(&password).as_bytes(), KdfParams::DEFAULT, salt, nonce, KdfPolicy::Production)?;
+        let text = nb_keystore::seal(
+            &self.data,
+            nb_keystore::nfkc(&password).as_bytes(),
+            KdfParams::DEFAULT,
+            salt,
+            nonce,
+            KdfPolicy::Production,
+        )?;
         let name = path.file_name().ok_or_else(|| WalletError::Io(format!("{}: not a file path", self.path)))?;
         let mut tmp_name = name.to_os_string();
         tmp_name.push(".tmp");

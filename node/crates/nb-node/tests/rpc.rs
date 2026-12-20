@@ -429,7 +429,11 @@ fn getmodel_reports_syncing_while_a_peer_is_ahead() {
     assert_eq!(syncing(rpc.addr), (Some(false), Some(0)), "no peer: synced");
     let listen = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
     let _peer = common::wire::connect(&node, listen.addr, 1, 50);
-    assert!(common::wait_for(|| syncing(rpc.addr) == (Some(true), Some(50)), 15), "a peer at 50: {:?}", syncing(rpc.addr));
+    assert!(
+        common::wait_for(|| syncing(rpc.addr) == (Some(true), Some(50)), 15),
+        "a peer at 50: {:?}",
+        syncing(rpc.addr)
+    );
     drop(_peer);
     drop(listen);
     drop(rpc);

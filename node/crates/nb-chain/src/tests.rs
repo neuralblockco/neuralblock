@@ -502,7 +502,6 @@ fn snapshot_roundtrip() {
     assert!(s.write_snapshot(&mut Vec::new()).is_err(), "height 17 is not a checkpoint");
 }
 
-
 // NB_STACK_OVERRIDE (test runs): a stack triggered after block 30 activates at 36, the next checkpoint multiple at
 // least two blocks on, whatever the attempt counter says. The state switches at block 35 (a - 1): its model is already
 // the grown one, so block 36 is the first mined on the stacked model.

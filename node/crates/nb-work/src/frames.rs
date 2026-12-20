@@ -561,7 +561,8 @@ pub fn model_frames_into(state: &State, out: &mut Vec<u8>) {
                 values.extend_from_slice(&v.to_le_bytes());
             }
             values.extend(u[off..off + part.len()].iter().map(|&x| x as u8));
-            let head = [(i as u32).to_le_bytes(), (off as u32).to_le_bytes(), (part.len() as u32).to_le_bytes()].concat();
+            let head =
+                [(i as u32).to_le_bytes(), (off as u32).to_le_bytes(), (part.len() as u32).to_le_bytes()].concat();
             frame_into(out, MSG_MODEL_CHUNK, &[&id, &head, &values]);
         }
     }
@@ -728,10 +729,8 @@ pub fn bind_frames_into(sum: &BoundSum, out: &mut Vec<u8>) {
         return;
     }
     let root = sum.root();
-    let groups: Vec<(u64, u64)> = (0..n)
-        .step_by(BIND_CHUNKS_PER_FRAME)
-        .map(|c| (c, (n - c).min(BIND_CHUNKS_PER_FRAME as u64)))
-        .collect();
+    let groups: Vec<(u64, u64)> =
+        (0..n).step_by(BIND_CHUNKS_PER_FRAME).map(|c| (c, (n - c).min(BIND_CHUNKS_PER_FRAME as u64))).collect();
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
     let packed: Vec<Vec<u8>> = std::thread::scope(|scope| {
         let per = groups.len().div_ceil(threads).max(1);
@@ -801,8 +800,8 @@ impl BindAssembler {
         if first != self.next || k == 0 || k > BIND_CHUNKS_PER_FRAME || first + k as u64 > self.n {
             return Err(FrameError::BadShape("bind chunks out of order".into()));
         }
-        let values = unpack_entries(&p[38..], k * BIND_CHUNK)
-            .ok_or(FrameError::BadShape("bind chunks do not unpack".into()))?;
+        let values =
+            unpack_entries(&p[38..], k * BIND_CHUNK).ok_or(FrameError::BadShape("bind chunks do not unpack".into()))?;
         self.entries.extend_from_slice(&values);
         self.next += k as u64;
         Ok(())
