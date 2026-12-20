@@ -91,6 +91,10 @@ the Linux CUDA build; the plain Windows build runs ledger nodes, wallets and the
 
 ## Mining through a pool
 
+The full guide (supported GPUs and drivers, Windows and macOS, several GPUs, tuning, troubleshooting) is
+[MINING.md](MINING.md).
+
+
 Point the GPU miner at a pool instead of a node: `nb-miner-gpu --node <pool host>:<port> --user <tneu1q... address>.<rig name>`.
 The pool runs the full node; a connected GPU miner may be given small verification jobs (never more than about a quarter
 of its GPU) and is credited for them. The testnet pool's address is given in the launch announcement.

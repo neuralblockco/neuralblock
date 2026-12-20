@@ -52,6 +52,16 @@ fn the_miner_finds_blocks_and_the_next_block_lists_its_shares() {
     let files = nb_cpuminer::datasets(vec![Arc::new(Dataset::test(&profile, 16))]);
     let miner = nb_cpuminer::start(work.addr, files, 2, ANY_LANE, "test-miner").expect("miner");
     assert!(wait_for(|| node.height() >= 6, 300), "the chain stopped at height {}", node.height());
+    // A new tip's job goes out at once with no share list; the job listing the round's shares follows when its
+    // template is ready, a second or two later (it is built off the node lock). A block found in between lists no
+    // shares. Keep mining until some block lists its parent's winner, so the listing itself is always exercised.
+    let lists_a_winner = || {
+        (2..=node.height()).any(|h| {
+            let (p, b) = (node.block_at(h - 1).unwrap(), node.block_at(h).unwrap());
+            b.shares.contains(&nb_chain::ShareRecord::of_header(&p.header))
+        })
+    };
+    assert!(wait_for(lists_a_winner, 300), "no block listed its parent's winner by height {}", node.height());
     let stats = miner.stats().clone();
     assert!(wait_for(|| stats.accepted.load(Ordering::Relaxed) >= 5, 60));
     assert_eq!(stats.rejected.load(Ordering::Relaxed), 0, "no solution was refused");
@@ -62,20 +72,24 @@ fn the_miner_finds_blocks_and_the_next_block_lists_its_shares() {
     assert!(blocks[0].shares.is_empty());
     let mut listed = 0;
     for (i, pair) in blocks.windows(2).enumerate() {
-        // The winner of a round is a share of that round and is reported before the solution, so the next block
-        // lists it (the cap of 80 leaves room for it).
+        // The winner of a round is a share of that round and is reported before the solution, so a block that lists
+        // its round's shares lists the winner (the cap of 80 leaves room for it). A block may list none only when it
+        // came before the share job could be ready: within 3 s of its parent.
         let h = i + 1; // blocks[0] is height 1
-        assert!(
-            pair[1].shares.contains(&nb_chain::ShareRecord::of_header(&pair[0].header)),
-            "block {} does not list the winner of block {h} ({} shares listed; chain height {height}; times {} and {})",
-            h + 1,
-            pair[1].shares.len(),
-            pair[0].header.time,
-            pair[1].header.time
-        );
+        let gap = pair[1].header.time.saturating_sub(pair[0].header.time);
+        if pair[1].shares.is_empty() {
+            assert!(gap <= 3, "block {} lists no shares {gap} s after block {h} (chain height {height})", h + 1);
+        } else {
+            assert!(
+                pair[1].shares.contains(&nb_chain::ShareRecord::of_header(&pair[0].header)),
+                "block {} lists {} shares but not the winner of block {h} (chain height {height})",
+                h + 1,
+                pair[1].shares.len()
+            );
+        }
         listed += pair[1].shares.len();
     }
-    assert!(listed >= blocks.len() - 1, "{listed} shares in {} blocks", blocks.len());
+    assert!(listed >= 1, "no shares listed in {} blocks", blocks.len());
     assert!(stats.shares.load(Ordering::Relaxed) as usize >= listed, "every listed share was sent");
     assert_ne!(
         node.model_root(),
