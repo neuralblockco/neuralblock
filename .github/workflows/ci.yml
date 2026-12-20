@@ -3,7 +3,10 @@ name: ci
 
 on:
   push:
+    # A version tag (v1.1.0-pre-mainnet.1, ...) also builds the release and publishes it as a draft for signing.
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -66,6 +69,27 @@ jobs:
             echo "mainnet started without a pinned data tree"; exit 1
           fi
 
+  wasm:
+    # The wallet core (nb-wasm over nb-tx) for the wallets: nb_wasm.wasm with its SHA-256 and this commit, as an
+    # artifact the wallet repository takes in (it commits the file and records where it came from).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
+          rustup default 1.99.1
+      - name: Build
+        run: |
+          cargo build --locked --release --manifest-path node/Cargo.toml -p nb-wasm --target wasm32-unknown-unknown
+          mkdir -p dist && cp node/target/wasm32-unknown-unknown/release/nb_wasm.wasm dist/
+          (cd dist && sha256sum nb_wasm.wasm > nb_wasm.wasm.sha256 && echo "$GITHUB_SHA" > NODE_COMMIT && cat nb_wasm.wasm.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-wasm
+          path: dist/
+          retention-days: 30
+
   cuda-emulation:
     # The CUDA kernels compiled as host C++ (no GPU): units and every pinned vector on both kernel paths and each
     # emulated architecture class, plus the undefined-behaviour build of the units.
@@ -91,6 +115,7 @@ jobs:
           cd build/cuda && NBG_UNITS_QUICK=1 ./test_ubsan units
 
   release-cuda:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # The GPU builds for Linux x86_64: the full node (nb-node with --gpu replay) and nb-miner-gpu, compiled with nvcc for
     # every supported class (sm_61 to sm_120). No GPU on the runner: compiling needs none, and every binary self-tests
     # its devices against the reference at start. Windows GPU users run these in WSL2.
@@ -128,6 +153,7 @@ jobs:
           retention-days: 14
 
   release-binaries:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Node, wallet and CPU miner for every desktop platform, as downloadable artifacts of each run.
     needs: checks
     strategy:
@@ -137,6 +163,8 @@ jobs:
           - { os: ubuntu-latest, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, name: linux-arm64 }
           - { os: macos-latest, name: macos-arm64 }
+          # Intel Macs: cross-built on the Apple-silicon runner (the Xcode toolchain targets both)
+          - { os: macos-latest, name: macos-x86_64, target: x86_64-apple-darwin }
           # Windows is cross-built on Linux with MinGW-w64 GCC (the consensus C needs __int128 and POSIX threads)
           - { os: ubuntu-latest, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
@@ -147,6 +175,12 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
+      - name: Cross target (Intel Mac)
+        if: matrix.target != ''
+        shell: bash
+        run: |
+          rustup target add ${{ matrix.target }}
+          echo NB_TARGET=${{ matrix.target }} >> "$GITHUB_ENV"
       - name: MinGW-w64 cross toolchain (Windows build)
         if: matrix.name == 'windows-x86_64'
         run: |
@@ -167,7 +201,7 @@ jobs:
         run: |
           mkdir -p dist
           rel=node/target/${NB_TARGET:+$NB_TARGET/}release
-          for b in nb-node nb-wallet nb-miner-cpu; do
+          for b in nb-node nb-wallet nb-miner-cpu nb-seeder; do
             for f in $rel/$b $rel/$b.exe; do [ -f "$f" ] && cp "$f" dist/; done
           done
           ls -la dist
@@ -176,3 +210,57 @@ jobs:
           name: neuralblock-${{ matrix.name }}
           path: dist/
           retention-days: 14
+
+  release:
+    # A version tag: every platform's binaries packed per platform, SHA256SUMS over all files, and a DRAFT pre-release.
+    # The draft is published by hand after SHA256SUMS is signed offline with the release key (SHA256SUMS.minisig2).
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-cuda, release-binaries, wasm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+      - name: Pack per platform and checksum
+        shell: bash
+        run: |
+          v=${GITHUB_REF_NAME}
+          mkdir -p out
+          for d in artifacts/neuralblock-*; do
+            p=${d#artifacts/neuralblock-}
+            chmod +x "$d"/* 2>/dev/null || true
+            if [[ $p == windows-* ]]; then (cd "$d" && zip -q -9 "../../out/neuralblock-$v-$p.zip" *)
+            else tar -C "$d" -czf "out/neuralblock-$v-$p.tar.gz" .; fi
+          done
+          cp artifacts/nb-wasm/nb_wasm.wasm out/
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - name: Draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "NeuralBlock $GITHUB_REF_NAME" \
+            --notes "Pre-mainnet release for the public testnet. Verify downloads with SHA256SUMS and its signature SHA256SUMS.minisig2 (minisign 2; public key in SECURITY.md)."
+
+  release-docker:
+    # A version tag: the node and CPU-miner images on GitHub's container registry, tagged with the version.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          for t in node miner-cpu; do
+            docker build --target $t -t ghcr.io/$owner/nb-$t:${GITHUB_REF_NAME} .
+            docker push ghcr.io/$owner/nb-$t:${GITHUB_REF_NAME}
+          done
