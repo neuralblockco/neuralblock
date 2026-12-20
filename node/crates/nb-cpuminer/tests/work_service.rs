@@ -61,10 +61,18 @@ fn the_miner_finds_blocks_and_the_next_block_lists_its_shares() {
     let blocks: Vec<_> = (1..=height).map(|h| node.block_at(h).unwrap()).collect();
     assert!(blocks[0].shares.is_empty());
     let mut listed = 0;
-    for pair in blocks.windows(2) {
+    for (i, pair) in blocks.windows(2).enumerate() {
         // The winner of a round is a share of that round and is reported before the solution, so the next block
         // lists it (the cap of 80 leaves room for it).
-        assert!(pair[1].shares.contains(&nb_chain::ShareRecord::of_header(&pair[0].header)), "height {height}");
+        let h = i + 1; // blocks[0] is height 1
+        assert!(
+            pair[1].shares.contains(&nb_chain::ShareRecord::of_header(&pair[0].header)),
+            "block {} does not list the winner of block {h} ({} shares listed; chain height {height}; times {} and {})",
+            h + 1,
+            pair[1].shares.len(),
+            pair[0].header.time,
+            pair[1].header.time
+        );
         listed += pair[1].shares.len();
     }
     assert!(listed >= blocks.len() - 1, "{listed} shares in {} blocks", blocks.len());
