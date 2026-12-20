@@ -46,6 +46,7 @@ FROM runtime AS node
 LABEL org.opencontainers.image.title="nb-node"
 COPY --from=build /out/nb-node /out/nb-wallet /usr/local/bin/
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=0644 docker/lanes.sh /usr/local/lib/nb/lanes.sh
 ENV NB_DATA_DIR=/data
 VOLUME ["/data"]
 EXPOSE 7350 17350 27350
@@ -54,9 +55,12 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["run"]
 
-# CPU miner. It reads the lane files from /data/lanes and talks to the work service of a node.
+# CPU miner. It reads the lane files from /data/lanes and talks to a pool or a node's work service; on its own (NB_POOL)
+# it fetches the lane files itself (docker/miner-entrypoint.sh).
 FROM runtime AS miner-cpu
 LABEL org.opencontainers.image.title="nb-miner-cpu"
 COPY --from=build /out/nb-miner-cpu /usr/local/bin/
-ENTRYPOINT ["nb-miner-cpu"]
+COPY --chmod=0755 docker/miner-entrypoint.sh /usr/local/bin/nb-miner-entry
+COPY --chmod=0644 docker/lanes.sh /usr/local/lib/nb/lanes.sh
+ENTRYPOINT ["nb-miner-entry", "nb-miner-cpu"]
 CMD ["--node", "127.0.0.1:7351", "--data", "/data/lanes", "--plain"]

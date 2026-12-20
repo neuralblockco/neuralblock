@@ -28,37 +28,9 @@ fi
 data="${NB_DATA_DIR:-/data}"
 lanes="${NB_LANES_DIR:-$data/lanes}"
 
-# One or more lane files: NB_LANES_URL and NB_LANES_SHA256 are space-separated lists in the same order (testnet: the
-# root-A file and the easy-data warm-up file).
-fetch_lane() { # url sha256
-  name="$(basename "$1" .zst)"
-  [ -s "$lanes/$name" ] && return 0
-  mkdir -p "$lanes"
-  # The URL is not printed (it may carry a token in its query), and the bearer token goes to curl as a config on
-  # stdin (printf is a shell builtin), so it is in no argument list that `ps` shows.
-  echo "nb: fetching $name"
-  if [ -n "${NB_LANES_TOKEN:-}" ]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$NB_LANES_TOKEN" |
-      curl -fL --retry 5 --retry-delay 10 -C - -K - -o "$lanes/$name.zst.part" "$1"
-  else
-    curl -fL --retry 5 --retry-delay 10 -C - -o "$lanes/$name.zst.part" "$1"
-  fi
-  echo "$2  $lanes/$name.zst.part" | sha256sum -c - >/dev/null || {
-    echo "nb: $name.zst does not match its SHA-256; removed" >&2; rm -f "$lanes/$name.zst.part"; exit 65; }
-  zstd -q -d -f "$lanes/$name.zst.part" -o "$lanes/$name.part" && mv "$lanes/$name.part" "$lanes/$name" \
-    && rm -f "$lanes/$name.zst.part"
-  echo "nb: $name ready"
-}
-if [ -n "${NB_LANES_URL:-}" ]; then
-  [ -n "${NB_LANES_SHA256:-}" ] || { echo "nb: NB_LANES_URL needs NB_LANES_SHA256" >&2; exit 64; }
-  set -- $NB_LANES_SHA256
-  for url in $NB_LANES_URL; do
-    [ $# -gt 0 ] || { echo "nb: NB_LANES_SHA256 has fewer entries than NB_LANES_URL" >&2; exit 64; }
-    fetch_lane "$url" "$1"
-    shift
-  done
-  [ $# -eq 0 ] || { echo "nb: NB_LANES_SHA256 has more entries than NB_LANES_URL" >&2; exit 64; }
-fi
+# One or more lane files (testnet: the root-A file and the easy-data warm-up file): docker/lanes.sh.
+. /usr/local/lib/nb/lanes.sh
+fetch_lanes
 
 if [ -n "${NB_MINER_ADDRESS:-}" ]; then
   NB_MINER_LOCK="$(nb-wallet lock-of "$NB_MINER_ADDRESS")"

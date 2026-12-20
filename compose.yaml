@@ -1,5 +1,6 @@
 # Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
-# A node and a miner on one host. Set the address that receives the rewards, then:
+# A node and a miner on one host, or a miner alone for a pool.
+# Node (and an attached miner): set the address that receives the rewards, then:
 #   NB_MINER_ADDRESS=neu1q... docker compose up -d                        (node only)
 #   NB_MINER_ADDRESS=neu1q... docker compose --profile cpu up -d          (node and CPU miner)
 #   NB_NETWORK=regtest NB_MINER_ADDRESS=rneu1q... docker compose --profile cpu up -d     (a local chain)
@@ -8,6 +9,9 @@
 # TESTNET.md: the pinned commit of neuralblockco/testnet-lanes): the node fetches its lane file once.
 # The work service of the node listens on the loopback interface of its container, so the miner shares the network
 # namespace of the node. Variables: docker/entrypoint.sh.
+# Miner alone, for a pool (no node; the miner fetches the lane files itself):
+#   NB_NETWORK=testnet NB_POOL=<pool host>:<port> NB_POOL_USER=tneu1q....rig1 NB_LANES_URL=... NB_LANES_SHA256=... \
+#     docker compose --profile pool-gpu up -d          (or --profile pool-cpu). Variables: docker/miner-entrypoint.sh.
 name: neuralblock
 
 services:
@@ -23,7 +27,8 @@ services:
       - "${NB_P2P_PORT:-7350}:${NB_P2P_PORT:-7350}"
     environment:
       NB_NETWORK: ${NB_NETWORK:-mainnet}
-      NB_MINER_ADDRESS: ${NB_MINER_ADDRESS:?set NB_MINER_ADDRESS to the neu1q address that receives the rewards}
+      # The node pays its block rewards to it; without it the node runs but refuses miners (relay mode).
+      NB_MINER_ADDRESS: ${NB_MINER_ADDRESS:-}
       NB_SEEDS: ${NB_SEEDS:-}
       NB_MAX_PEERS: ${NB_MAX_PEERS:-}
       NB_P2P_PORT: ${NB_P2P_PORT:-7350}
@@ -53,6 +58,8 @@ services:
       target: miner-cpu
     image: nb-miner-cpu:local
     command: ["--node", "127.0.0.1:${NB_WORK_PORT:-7351}", "--data", "/data/lanes", "--plain"]
+    environment:
+      NB_NETWORK: ${NB_NETWORK:-mainnet}
     volumes:
       - nb-data:/data:ro
     read_only: true
@@ -73,6 +80,8 @@ services:
       target: miner-gpu
     image: nb-miner-gpu:local
     command: ["--node", "127.0.0.1:${NB_WORK_PORT:-7351}", "--data", "/data/lanes", "--plain"]
+    environment:
+      NB_NETWORK: ${NB_NETWORK:-mainnet}
     deploy:
       resources:
         reservations:
@@ -86,5 +95,65 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
+  # A miner alone for a pool (no node): NB_POOL and NB_POOL_USER; it fetches and keeps the lane files in nb-lanes.
+  pool-miner-gpu:
+    profiles: [pool-gpu]
+    restart: unless-stopped
+    init: true
+    build:
+      context: .
+      dockerfile: Dockerfile.cuda
+      target: miner-gpu
+    image: nb-miner-gpu:local
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      NB_NETWORK: ${NB_NETWORK:-mainnet}
+      NB_POOL: ${NB_POOL:-}
+      NB_POOL_USER: ${NB_POOL_USER:-}
+      NB_DEVICES: ${NB_DEVICES:-}
+      NB_MINER_ARGS: ${NB_MINER_ARGS:-}
+      NB_LANES_URL: ${NB_LANES_URL:-}
+      NB_LANES_SHA256: ${NB_LANES_SHA256:-}
+      NB_LANES_TOKEN: ${NB_LANES_TOKEN:-}
+    volumes:
+      - nb-lanes:/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  pool-miner-cpu:
+    profiles: [pool-cpu]
+    restart: unless-stopped
+    init: true
+    build:
+      context: .
+      target: miner-cpu
+    image: nb-miner-cpu:local
+    environment:
+      NB_NETWORK: ${NB_NETWORK:-mainnet}
+      NB_POOL: ${NB_POOL:-}
+      NB_POOL_USER: ${NB_POOL_USER:-}
+      NB_DEVICES: ${NB_DEVICES:-}
+      NB_MINER_ARGS: ${NB_MINER_ARGS:-}
+      NB_LANES_URL: ${NB_LANES_URL:-}
+      NB_LANES_SHA256: ${NB_LANES_SHA256:-}
+      NB_LANES_TOKEN: ${NB_LANES_TOKEN:-}
+    volumes:
+      - nb-lanes:/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 volumes:
   nb-data:
+  nb-lanes:

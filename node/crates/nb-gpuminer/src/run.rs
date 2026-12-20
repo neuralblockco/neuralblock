@@ -10,7 +10,7 @@ use nb_pow::neuralhash::{Dataset, Profile};
 use nb_work::ANY_LANE;
 
 const USAGE: &str = "usage: nb-miner-gpu --node HOST:PORT (--data DIR [--context T] | --regtest) [--devices 0,1,...]
-                    [--kernel tc|dp4a] [--workers N] [--batch N] [--reserve-mib N] [--audit-every N] [--lane L] [--user ADDRESS.WORKER] [--once]
+                    [--kernel tc|dp4a] [--workers N] [--batch N] [--reserve-mib N] [--audit-every N] [--lane L] [--user ADDRESS.WORKER] [--once] [--plain]
        nb-miner-gpu --selftest [--devices 0,1,...]
 
   --user         ADDRESS.WORKER for a pool: the payout address and a worker name (default: the miner's name)
@@ -110,6 +110,8 @@ fn parse(args: &[String]) -> Result<Args, ()> {
             "--regtest" => a.regtest = true,
             "--selftest" => a.selftest = true,
             "--once" => a.once = true,
+            // Accepted for the same command line as nb-miner-cpu: this miner always writes plain log lines.
+            "--plain" => {}
             _ => {
                 let v = args.get(i + 1).ok_or(())?;
                 match flag {

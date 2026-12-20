@@ -70,6 +70,52 @@ jobs:
             echo "mainnet started without a pinned data tree"; exit 1
           fi
 
+  docker-e2e:
+    # The images as users run them, on a local regtest chain: a node with an attached CPU miner (compose, profile cpu)
+    # must mine blocks; then a CPU miner alone, pointed at that node's work service as it would be at a pool
+    # (NB_POOL), must keep the chain growing. The GPU image is built for one architecture and must start: the runner has
+    # no GPU, so it reports that no CUDA device was found (GPU mining in a container is checked on a GPU machine).
+    runs-on: ubuntu-latest
+    env:
+      NB_NETWORK: regtest
+      NB_P2P_PORT: "27350"
+      NB_WORK_PORT: "27351"
+      NB_RPC_PORT: "27352"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the node and CPU-miner images
+        run: docker compose --profile cpu build node miner
+      - name: A regtest node with an attached miner mines blocks
+        run: |
+          addr=$(docker run --rm -e NB_WALLET_PASSWORD=ci --entrypoint sh nb-node:local -c \
+            'nb-wallet --regtest --wallet /tmp/w.neuwallet new >/dev/null 2>&1 && nb-wallet --regtest --wallet /tmp/w.neuwallet address')
+          echo "payout address $addr"
+          echo "NB_MINER_ADDRESS=$addr" >> "$GITHUB_ENV"
+          NB_MINER_ADDRESS=$addr docker compose --profile cpu up -d node miner
+          height() { docker compose exec -T node curl -s -m 5 -X POST -H 'content-type: application/json' \
+            -d '{"method":"getblockcount","params":[]}' http://127.0.0.1:27352 | grep -oE '"result": *[0-9]+' | grep -oE '[0-9]+$'; }
+          for i in $(seq 1 120); do h=$(height || true); [ "${h:-0}" -ge 3 ] && break; sleep 5; done
+          echo "height ${h:-none}"; [ "${h:-0}" -ge 3 ] || { docker compose logs --tail 60; exit 1; }
+          echo "H1=$h" >> "$GITHUB_ENV"
+      - name: A CPU miner alone (NB_POOL) keeps mining
+        run: |
+          docker compose --profile cpu stop miner
+          docker run -d --name lone-miner --network container:neuralblock-node-1 -e NB_NETWORK=regtest \
+            -e NB_POOL=127.0.0.1:27351 -e NB_POOL_USER="$NB_MINER_ADDRESS.ci" nb-miner-cpu:local
+          height() { docker compose exec -T node curl -s -m 5 -X POST -H 'content-type: application/json' \
+            -d '{"method":"getblockcount","params":[]}' http://127.0.0.1:27352 | grep -oE '"result": *[0-9]+' | grep -oE '[0-9]+$'; }
+          for i in $(seq 1 120); do h=$(height || true); [ "${h:-0}" -ge $((H1 + 2)) ] && break; sleep 5; done
+          echo "height ${h:-none} (was $H1 when the attached miner stopped)"; docker logs --tail 15 lone-miner
+          [ "${h:-0}" -ge $((H1 + 2)) ] || { docker logs lone-miner | tail -60; exit 1; }
+      - name: The GPU image builds and starts
+        run: |
+          docker build -f Dockerfile.cuda --target miner-gpu --build-arg NB_CUDA_ARCHS=86 -t nb-miner-gpu:ci .
+          out=$(docker run --rm nb-miner-gpu:ci --selftest 2>&1 || true); echo "$out" | tail -5
+          echo "$out" | grep -qi "cuda" || { echo "the GPU miner did not start"; exit 1; }
+      - name: Stop
+        if: always()
+        run: docker rm -f lone-miner 2>/dev/null; docker compose --profile cpu down -v
+
   wasm:
     # The wallet core (nb-wasm over nb-tx) for the wallets: nb_wasm.wasm with its SHA-256 and this commit, as an
     # artifact the wallet repository takes in (it commits the file and records where it came from).

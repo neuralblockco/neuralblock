@@ -73,13 +73,11 @@ fn the_miner_finds_blocks_and_the_next_block_lists_its_shares() {
     let mut listed = 0;
     for (i, pair) in blocks.windows(2).enumerate() {
         // The winner of a round is a share of that round and is reported before the solution, so a block that lists
-        // its round's shares lists the winner (the cap of 80 leaves room for it). A block may list none only when it
-        // came before the share job could be ready: within 3 s of its parent.
+        // its round's shares lists the winner (the cap of 80 leaves room for it). A block mined from the tip's first
+        // job (sent before the share list is ready) lists none; its timestamp is the job's, so it says nothing about
+        // how quickly the block came.
         let h = i + 1; // blocks[0] is height 1
-        let gap = pair[1].header.time.saturating_sub(pair[0].header.time);
-        if pair[1].shares.is_empty() {
-            assert!(gap <= 3, "block {} lists no shares {gap} s after block {h} (chain height {height})", h + 1);
-        } else {
+        if !pair[1].shares.is_empty() {
             assert!(
                 pair[1].shares.contains(&nb_chain::ShareRecord::of_header(&pair[0].header)),
                 "block {} lists {} shares but not the winner of block {h} (chain height {height})",

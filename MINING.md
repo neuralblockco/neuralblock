@@ -55,8 +55,24 @@ implementation and refuses any GPU whose results differ.
   itself is not needed; the binaries carry what they use.
 - **Full nodes** (solo mining) replay every share in every block. That needs an RTX 30-series card or newer, and
   takes up to about half of one such card's time. Older cards can mine through a pool.
-- **Shared or virtual GPUs:** use a whole card. Services that time-slice one GPU between several customers make each
-  attempt wait for its turn; the miner still works, but slowly and unevenly.
+
+### Desktop GPUs, laptop GPUs and external GPUs
+
+Any NVIDIA GPU in the table above works, whether it sits in a desktop, a laptop or an external enclosure, as long as it
+has 8 GB of memory or more.
+
+- **Desktops:** one card or several in the same machine. The miner uses every GPU it finds; `--devices` picks some of
+  them (section 8).
+- **Laptops** (for example RTX 3060-3080 Laptop, RTX 4060-4090 Laptop, RTX 5060-5090 Laptop): check the GPU's memory
+  first; some laptop models have 6 GB or less. Run on mains power with the performance power mode, and keep the vents
+  clear: laptop GPUs lower their clocks when hot or on battery. On laptops with both integrated and NVIDIA graphics,
+  the miner uses the NVIDIA GPU through CUDA directly; nothing needs to be switched. On Linux, install the NVIDIA
+  driver (the open-source `nouveau` driver does not run CUDA).
+- **External GPUs** (Thunderbolt or OCuLink enclosures): on Windows and Linux an external NVIDIA card appears to CUDA
+  like an internal one. The enclosure's link is slower than a desktop slot, which matters little for mining: the model
+  is loaded once per block and the attempts run on the card.
+
+Check what the miner sees with `nvidia-smi` (it lists every NVIDIA GPU and its memory) and `nb-miner-gpu --selftest`.
 
 ### CPUs
 
@@ -68,12 +84,21 @@ take verification jobs.
 
 | System | GPU mining | CPU mining | Full node with GPU replay |
 | --- | --- | --- | --- |
-| Linux (x86_64) | yes | yes | yes |
-| Windows 10 / 11 | through WSL2, with the Linux CUDA archive | yes (native `.exe`) | through WSL2 |
+| Linux (x86_64) | yes, natively | yes | yes |
+| Windows 10 / 11 | yes, through WSL2 with the Linux CUDA archive (desktop, laptop and external NVIDIA GPUs alike) | yes (native `.exe`) | through WSL2 |
 | macOS | no (no NVIDIA support) | yes | no |
 
-**WSL2 on Windows:** install a current NVIDIA driver on Windows itself, then Ubuntu in WSL2 (`wsl --install`). The GPU
-is visible inside WSL2 (`nvidia-smi` works there); do not install a Linux NVIDIA driver inside it.
+**Linux:** install the NVIDIA driver from your distribution (for example `sudo ubuntu-drivers install` on Ubuntu) or
+from NVIDIA, reboot, and check `nvidia-smi`. Then unpack the CUDA archive and run the miner; no CUDA toolkit is needed.
+
+**Windows (WSL2):** the GPU miner runs in WSL2, the Linux environment built into Windows 10 (21H2 and later) and
+Windows 11:
+1. Install the current NVIDIA driver for your GPU on Windows itself (the normal Game Ready or Studio driver).
+2. In PowerShell as administrator: `wsl --install -d Ubuntu`, then restart and open "Ubuntu" from the Start menu.
+3. Inside Ubuntu, `nvidia-smi` lists your GPU. Do not install a Linux NVIDIA driver inside WSL2: Windows provides it.
+4. Download the Linux CUDA archive inside Ubuntu, unpack it, and run `nb-miner-gpu` there as on Linux. The lane files
+   belong inside Ubuntu's own folders (for example `~/lanes`), which are much faster than the Windows drives under
+   `/mnt/c`.
 
 ## 4. Lane files
 
@@ -116,7 +141,31 @@ The pool's address and its rules (fee, payout threshold, payout interval) are on
 The node and the miner can share one GPU; the node's replay takes priority over mining time. With several GPUs, give
 the node one card and mine on the others.
 
-## 7. Several GPUs and tuning
+## 7. Docker
+
+The repository's `compose.yaml` runs a miner on its own for a pool (no node), or a node with an attached miner.
+
+**Miner alone, for a pool.** It downloads and checks the lane files on first start and keeps them in a volume:
+
+```sh
+git clone https://github.com/neuralblockco/neuralblock.git && cd neuralblock
+export NB_NETWORK=testnet NB_POOL=<pool host>:<port> NB_POOL_USER=tneu1q....rig1
+B=https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve
+export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst"
+export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec"
+docker compose --profile pool-gpu up -d        # NVIDIA GPUs; --profile pool-cpu for the CPU miner
+docker compose logs -f
+```
+
+Optional: `NB_DEVICES=0,1` (which GPUs) and `NB_MINER_ARGS="--workers 2"` (more options, section 8).
+
+GPU containers need the **NVIDIA Container Toolkit** on the host (Linux, or WSL2 on Windows with Docker Desktop's WSL2
+backend). Check it with `docker run --rm --gpus all nvidia/cuda:12.9.1-base-ubuntu22.04 nvidia-smi`.
+
+**Node with an attached miner** (solo mining): see the Docker quick start in [TESTNET.md](TESTNET.md)
+(`docker compose --profile gpu up -d node miner-gpu`).
+
+## 8. Several GPUs and tuning
 
 | Option | Default | Use |
 | --- | --- | --- |
@@ -131,7 +180,7 @@ the node one card and mine on the others.
 For the CPU miner: `--threads N` (mining threads), `--engine auto|avx512vnni|avx512|avx2|neon|scalar|reference`
 and `--engine-threads N`.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
@@ -140,7 +189,7 @@ and `--engine-threads N`.
 | Out of GPU memory | lower `--batch`, or raise `--reserve-mib` if another program uses the card |
 | The miner keeps reconnecting | the node or pool address and port; the node's log; firewall rules |
 | A lane file is refused | download it again and check its SHA-256; it must be the file the release names |
-| Low or uneven speed | another program on the GPU, thermal throttling, or a time-shared cloud GPU |
+| Low or uneven speed | another program on the GPU, thermal or power limits |
 
 When reporting a problem, include the GPU model, driver version, operating system, release version, and the log lines
 around the event.
