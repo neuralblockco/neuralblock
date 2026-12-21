@@ -1,0 +1,35 @@
+name: release-images
+
+# Builds the node and CPU-miner container images at a release tag and pushes them to GitHub's container registry,
+# tagged with the release's version. Started by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          echo "commit $(git rev-parse HEAD)"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          for t in node miner-cpu; do
+            docker build --target $t --label org.opencontainers.image.revision=$(git rev-parse HEAD) \
+              -t ghcr.io/$owner/nb-$t:$TAG .
+            docker push ghcr.io/$owner/nb-$t:$TAG
+          done
