@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use nb_chain::Work as ChainWork;
-use nb_chain::params::MAX_REORG;
+use nb_chain::params::MAX_DEEP_REORG;
 
 use super::lookup::{fork_height, prune_side_models};
 use super::{BlockOutcome, InvKind, Node, NodeError, NodeInner, now, short, trace_rss};
@@ -103,10 +103,10 @@ impl Node {
     }
 
     /// The valid known block with the most work above `base` (or equal to it when it is the `preciousblock`), whose
-    /// fork point is within `MAX_REORG` of the tip.
+    /// fork point is within `MAX_DEEP_REORG` of the tip.
     fn best_candidate(&self, inner: &NodeInner, base: ChainWork) -> Option<[u8; 32]> {
         let tip_h = inner.state.height();
-        let floor = tip_h.saturating_sub(MAX_REORG);
+        let floor = tip_h.saturating_sub(MAX_DEEP_REORG);
         let precious = self.evidence.lock().expect("evidence lock").precious;
         let marked = self.lowest_marked_best(inner);
         let mut best: Option<([u8; 32], ChainWork)> = None;
@@ -128,7 +128,7 @@ impl Node {
                 continue;
             }
             let Some(f) = fork_height(inner, id) else { continue };
-            if tip_h - f > MAX_REORG || marked.is_some_and(|m| f >= m) {
+            if tip_h - f > MAX_DEEP_REORG || marked.is_some_and(|m| f >= m) {
                 continue;
             }
             best = Some((*id, w));
@@ -155,7 +155,7 @@ impl Node {
 
     /// `invalidateblock`: marks `id` (and so its descendants) invalid on this node, kept across restarts. On the active
     /// chain the node switches to the valid branch with the most work, or cuts the chain back to the block's parent.
-    /// At most `MAX_REORG` blocks can be disconnected (the undo data of older blocks is not kept): a deeper block is
+    /// At most `MAX_DEEP_REORG` blocks can be disconnected (the undo data of older blocks is not kept): a deeper block is
     /// refused and nothing is marked.
     pub fn invalidate_block(&self, id: [u8; 32]) -> Result<Invalidated, String> {
         let inner = self.lock_inner();
@@ -169,9 +169,9 @@ impl Node {
         let on_best = inner.best_index.get(&id).copied();
         if let Some(h) = on_best {
             let n = tip_h - h + 1;
-            if n > MAX_REORG {
+            if n > MAX_DEEP_REORG {
                 return Err(format!(
-                    "the block is at height {h}, {n} blocks deep in the active chain: at most {MAX_REORG} can be \
+                    "the block is at height {h}, {n} blocks deep in the active chain: at most {MAX_DEEP_REORG} can be \
                      disconnected (the undo data and checkpoints of older blocks are not kept); nothing was marked"
                 ));
             }

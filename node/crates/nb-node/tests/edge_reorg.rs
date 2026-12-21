@@ -1,4 +1,4 @@
-//! Reorganisations at and around `MAX_REORG` (12), in the manner of Bitcoin Core's `feature_reorg` and
+//! Reorganisations at and around `MAX_REORG` (12) and the reorg cap (twice the work up to `MAX_DEEP_REORG`, 72), in the manner of Bitcoin Core's `feature_reorg` and
 //! `rpc_invalidateblock`: exactly 12 blocks across a checkpoint, 13 refused whatever the work, a heavier branch whose
 //! last block holds an invalid transaction (the node stays on its chain and keeps extending it), and a ledger node
 //! below its sync point following a heavier branch.
@@ -24,7 +24,7 @@ fn accept_all(node: &Node, blocks: &[Block]) {
 
 // MAX_REORG: a branch forking at the checkpoint 12 blocks below a tip of 24 replaces the chain once it carries more
 // work (12 equal-work blocks stay a side branch, the 13th reorganises, replaying from the checkpoint); a branch forking
-// 13 below the tip never does, even with far more blocks.
+// 14 below the tip with less than twice the work (20 blocks against 14) stays a side branch (the reorg cap).
 #[test]
 fn twelve_blocks_reorganise_thirteen_never() {
     let (d1, d2) = (temp_dir("reorg-12"), temp_dir("reorg-13"));
@@ -50,11 +50,86 @@ fn twelve_blocks_reorganise_thirteen_never() {
     for b in &deep {
         assert!(matches!(node.accept_block(b.clone()), Ok(BlockOutcome::Side { .. }) | Err(NodeError::Orphan)));
     }
-    assert_eq!(node.tip_id(), main[23].id(), "a fork 13 deep is never reorganised to");
+    assert_eq!(node.tip_id(), main[23].id(), "a fork 14 deep needs twice the work");
     drop(node);
     for d in [d1, d2] {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+// A stranded node: it kept mining its own 18 blocks above the fork while the network's
+// branch grew. Below twice the work (35 blocks against 18) it stays on its branch; at twice the work (36) it switches,
+// disconnecting 18 blocks (deeper than MAX_REORG), with the fork point's state rebuilt from a checkpoint.
+#[test]
+fn a_deep_split_heals_at_twice_the_work() {
+    let dir = temp_dir("reorg-split");
+    let main = Builder::new().blocks(42, 600);
+    let node = open(&dir);
+    accept_all(&node, &main);
+    // fork at height 24: 18 of the node's blocks above it
+    let network = Builder::on(&main[..24]).blocks(36, 601);
+    for (i, b) in network.iter().enumerate().take(35) {
+        let out = node.accept_block(b.clone());
+        assert!(matches!(out, Ok(BlockOutcome::Side { .. }) | Err(NodeError::Orphan)), "branch block {i}: {out:?}");
+    }
+    assert_eq!(node.tip_id(), main[41].id(), "35 blocks against 18: under twice the work, the node keeps its branch");
+    let out = node.accept_block(network[35].clone()).unwrap();
+    assert_eq!(out, BlockOutcome::Reorged { height: 60, disconnected: 18, connected: 36 });
+    assert_eq!(node.tip_id(), network[35].id());
+    // The old branch is a side branch now; it would need twice the work again to come back.
+    let back = Builder::on(&main).next(600);
+    assert!(matches!(node.accept_block(back), Ok(BlockOutcome::Side { .. })));
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A deep switch whose fork point lies below both in-memory checkpoints (48 and 60 at a tip of 66): the fork's state is
+// rebuilt from the checkpoint file of height 24 (deep-history checkpoints on disk), then the branch connects.
+#[test]
+fn a_deep_switch_rebuilds_from_a_checkpoint_on_disk() {
+    let dir = temp_dir("reorg-disk");
+    let main = Builder::new().blocks(66, 600);
+    let node = open(&dir);
+    accept_all(&node, &main);
+    // Older checkpoints are written on a thread of their own: wait for the one the switch needs.
+    let file = dir.join("checkpoints").join("24.ckpt");
+    for _ in 0..200 {
+        if file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(file.exists(), "the checkpoint of height 24 is kept on disk");
+    // fork at height 30: 36 blocks to disconnect, a branch of 72 (exactly twice)
+    let network = Builder::on(&main[..30]).blocks(72, 601);
+    for b in &network[..71] {
+        let out = node.accept_block(b.clone());
+        assert!(matches!(out, Ok(BlockOutcome::Side { .. }) | Err(NodeError::Orphan)), "{out:?}");
+    }
+    assert_eq!(node.tip_id(), main[65].id(), "71 against 36: under twice the work");
+    let out = node.accept_block(network[71].clone()).unwrap();
+    assert_eq!(out, BlockOutcome::Reorged { height: 102, disconnected: 36, connected: 72 });
+    assert_eq!(node.tip_id(), network[71].id());
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Deeper than MAX_DEEP_REORG (72) a branch is never followed, whatever its work: the operator resyncs.
+#[test]
+fn a_fork_deeper_than_seventy_two_is_never_followed() {
+    let dir = temp_dir("reorg-73");
+    let main = Builder::new().blocks(80, 600);
+    let node = open(&dir);
+    accept_all(&node, &main);
+    // fork at height 6: 74 blocks to disconnect, branch of 160 (more than twice)
+    let deep = Builder::on(&main[..6]).blocks(160, 601);
+    for b in &deep {
+        let out = node.accept_block(b.clone());
+        assert!(matches!(out, Ok(BlockOutcome::Side { .. }) | Err(NodeError::Orphan)), "{out:?}");
+    }
+    assert_eq!(node.tip_id(), main[79].id(), "a fork 74 deep is never reorganised to");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The next block of `b` with a transaction spending an output that does not exist (valid in every other rule).

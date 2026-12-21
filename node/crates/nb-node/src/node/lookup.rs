@@ -5,18 +5,18 @@
 use std::sync::Arc;
 
 use nb_chain::model::BlockState;
-use nb_chain::params::MAX_REORG;
+use nb_chain::params::{MAX_DEEP_REORG, MAX_REORG};
 use nb_chain::state::{StateReplay, StatesAt};
 
 use super::{MAX_SIDE_MODELS, NodeInner};
 use nb_chain::Block;
 
 /// The blocks from the fork point (exclusive) to `target`, oldest first, and the fork height, when `target` is a known
-/// block whose branch leaves the best chain within `MAX_REORG` of the tip (the branch `switch_to` connects).
+/// block whose branch leaves the best chain within `MAX_DEEP_REORG` of the tip (the branch `switch_to` connects).
 pub(super) fn branch_to(inner: &NodeInner, target: [u8; 32]) -> Option<(u32, Vec<Block>)> {
     let height = *inner.heights.get(&target)?;
     let fork = fork_height(inner, &target)?;
-    if inner.state.height().saturating_sub(fork) > MAX_REORG || fork >= height {
+    if inner.state.height().saturating_sub(fork) > MAX_DEEP_REORG || fork >= height {
         return None;
     }
     let mut branch = Vec::new();
@@ -60,9 +60,9 @@ pub(super) fn locator_start(inner: &NodeInner, locator: &[[u8; 32]]) -> u32 {
 }
 
 /// The states of a known block and of its parent, which a child is checked on. On the best chain: kept near the tip,
-/// replayed from a checkpoint deeper down, within `MAX_REORG` of the tip. On a side branch: the kept side states, or
+/// replayed from a checkpoint deeper down (in memory or on disk), within `MAX_DEEP_REORG` of the tip. On a side branch: the kept side states, or
 /// else a replay of the side blocks from the branch's fork point on the best chain (the side blocks were checked when
-/// they were accepted, so the replay compares no target). `None` when the fork is deeper than `MAX_REORG` below the
+/// they were accepted, so the replay compares no target). `None` when the fork is deeper than `MAX_DEEP_REORG` below the
 /// tip (such a branch can never be reorganised to) or a block of the path is unknown. The replay runs here, under the
 /// caller's node lock; `states_plan` lets a caller run it without the lock.
 pub(crate) fn states_of(inner: &NodeInner, id: &[u8; 32]) -> Option<(Arc<BlockState>, Arc<BlockState>)> {
@@ -77,7 +77,7 @@ pub(crate) fn states_of(inner: &NodeInner, id: &[u8; 32]) -> Option<(Arc<BlockSt
 /// each) and copies the weights per step; under the node lock it stopped every session of the node, including the
 /// one that had to deliver the update.
 pub(crate) fn states_plan(inner: &NodeInner, id: &[u8; 32]) -> Option<StatesAt> {
-    let floor = inner.state.height().saturating_sub(MAX_REORG + 1);
+    let floor = inner.state.height().saturating_sub(MAX_DEEP_REORG + 1);
     if let Some(height) = inner.best_index.get(id) {
         if *height < floor {
             return None;
@@ -118,7 +118,8 @@ pub(crate) fn states_plan(inner: &NodeInner, id: &[u8; 32]) -> Option<StatesAt> 
     Some(StatesAt::Replay(replay))
 }
 
-/// Drops side states more than `MAX_REORG` levels below the tip, then the lowest blocks until at most
+/// Drops side states (full models: memory) more than `MAX_REORG` levels below the tip; a deeper branch's blocks are
+/// kept and re-checked from the fork point when it is activated (`prepare_branch`). Then drops the lowest blocks until at most
 /// `MAX_SIDE_MODELS` remain. The bound limits the memory an attacker can pin with valid side-branch blocks.
 pub(super) fn prune_side_models(inner: &mut NodeInner) {
     let floor = inner.state.height().saturating_sub(MAX_REORG + 1);

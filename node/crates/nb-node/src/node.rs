@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nb_block::Header;
 use nb_chain::model::BlockState;
-use nb_chain::params::MAX_REORG;
+use nb_chain::params::{MAX_DEEP_REORG, reorg_allowed};
 use nb_chain::state::{ChainState, HeaderError, StatesAt};
 use nb_chain::{Block, Work as ChainWork};
 use nb_store::BlockStore;
@@ -769,7 +769,8 @@ impl Node {
     }
 
     /// Accepts a block: connects it when it extends the tip, keeps it as a side branch otherwise, and reorganises
-    /// when its branch carries strictly more cumulative work and removes at most `MAX_REORG` blocks. A local caller
+    /// when its branch carries strictly more cumulative work and passes the reorg cap (`params::reorg_allowed`: at
+    /// most `MAX_REORG` blocks removed, or up to `MAX_DEEP_REORG` with twice the work since the fork). A local caller
     /// is not subject to a proof budget.
     pub fn accept_block(&self, block: Block) -> Result<BlockOutcome, NodeError> {
         self.accept_block_from(block, None)
@@ -935,7 +936,7 @@ impl Node {
         }
 
         // Side branch: keep the block and its state, then compare cumulative work with the best chain. Equal work
-        // keeps the tip. A branch that would remove more than `MAX_REORG` blocks stays a side branch whatever its work.
+        // keeps the tip. A branch that would remove more blocks than the reorg cap allows for its work stays a side branch.
         // the store ranks tips by consensus work (listed shares included), recorded before the block.
         inner.store.record_work(&block, work)?;
         inner.store.put_block(&block)?;
@@ -955,7 +956,7 @@ impl Node {
     }
 
     /// Makes the known block `id` the tip when its branch has more work than the tip and leaves the best chain within
-    /// `MAX_REORG` (Bitcoin Core's `ActivateBestChain` for one candidate): branch blocks whose kept states were pruned
+    /// the reorg cap (Bitcoin Core's `ActivateBestChain` for one candidate): branch blocks whose kept states were pruned
     /// are checked first, without the node lock (`prepare_branch`), and the decision is taken again on the chain as it
     /// stands. A branch block still without a state (its check needs data not here yet, or it did not check) is never
     /// checked under the lock: the block stays a side block and is activated when offered again (a later block of its
@@ -968,8 +969,15 @@ impl Node {
             let height = *inner.heights.get(&id).ok_or(NodeError::Orphan)?;
             let work = *inner.block_work.get(&id).ok_or(NodeError::Orphan)?;
             let best_work = *inner.block_work.get(&inner.state.tip_id()).expect("the tip has work");
-            let deep = fork_height(&inner, &id).is_none_or(|f| inner.state.height().saturating_sub(f) > MAX_REORG);
-            if work <= best_work || deep {
+            // The reorg cap (the consensus rules): more work within MAX_REORG; between MAX_REORG and MAX_DEEP_REORG
+            // blocks, at least twice the work of the blocks replaced; never deeper.
+            let allowed = fork_height(&inner, &id).is_some_and(|f| {
+                let fork_work = inner.block_work.get(&inner.state.id_at(f)).copied();
+                fork_work.is_some_and(|fw| {
+                    reorg_allowed(inner.state.height().saturating_sub(f), best_work - fw, work - fw)
+                })
+            });
+            if work <= best_work || !allowed {
                 return Ok(BlockOutcome::Side { height });
             }
             let missing = branch_to(&inner, id)
@@ -1043,7 +1051,7 @@ impl Node {
     /// Makes the known block `target` the tip: the blocks of the best chain above its fork point are disconnected and
     /// its branch connected, each branch block on its kept side state when there is one (no new check), else checked
     /// again. The caller has decided by work (or by `invalidateblock` / `reconsiderblock` / `preciousblock`). A branch
-    /// whose fork is more than `MAX_REORG` below the tip stays a side branch (`Side`). When a branch block does not
+    /// whose fork is more than `MAX_DEEP_REORG` below the tip stays a side branch (`Side`). When a branch block does not
     /// connect the old chain is restored, the block is marked invalid (unless the check could not be done), and the
     /// error is returned.
     pub(crate) fn switch_to(&self, mut inner: InnerGuard<'_>, target: [u8; 32]) -> Result<BlockOutcome, NodeError> {
@@ -1053,7 +1061,7 @@ impl Node {
             return Ok(BlockOutcome::Side { height });
         };
         let depth = inner.state.height().saturating_sub(fork_height);
-        if depth > MAX_REORG || fork_height >= height {
+        if depth > MAX_DEEP_REORG || fork_height >= height {
             drop(inner);
             return Ok(BlockOutcome::Side { height });
         }

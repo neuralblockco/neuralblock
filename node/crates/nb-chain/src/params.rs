@@ -9,11 +9,40 @@ use nb_pow::neuralhash::eval::Evaluator;
 use nb_pow::neuralhash::{Dataset, Profile};
 
 use crate::tx::COIN;
+use crate::work::Work;
 
 /// Coinbase maturity in blocks, the same on mainnet, testnet and regtest (200).
 pub const COINBASE_MATURITY: u32 = 200;
-/// A node never disconnects more blocks than this.
+/// A switch that disconnects at most this many blocks needs only more work (the consensus rules, reorg cap).
 pub const MAX_REORG: u32 = 12;
+/// A node never disconnects more blocks than this; between `MAX_REORG` and this depth a branch needs
+/// `DEEP_REORG_FACTOR` times the work of the blocks it replaces.
+pub const MAX_DEEP_REORG: u32 = 72;
+/// How much more work since the fork a branch needs to replace more than `MAX_REORG` blocks.
+pub const DEEP_REORG_FACTOR: u32 = 2;
+
+/// Whether the best chain may switch to a competing valid branch: `depth` best-chain blocks above the fork point
+/// would be disconnected, `ours` is their cumulative block work and `theirs` that of the branch's blocks above the
+/// fork. More work is always needed (ties stay with the first seen); a switch of more than `MAX_REORG` blocks needs
+/// at least `DEEP_REORG_FACTOR` times the work, and one of more than `MAX_DEEP_REORG` blocks never happens (the
+/// operator resyncs). Exact integer arithmetic: `ours` covers at most 72 blocks of at most 2^233 work each, so the
+/// multiple cannot wrap.
+pub fn reorg_allowed(depth: u32, ours: Work, theirs: Work) -> bool {
+    if theirs <= ours {
+        return false;
+    }
+    if depth <= MAX_REORG {
+        return true;
+    }
+    if depth > MAX_DEEP_REORG {
+        return false;
+    }
+    let mut needed = Work::ZERO;
+    for _ in 0..DEEP_REORG_FACTOR {
+        needed = needed + ours;
+    }
+    theirs >= needed
+}
 /// At most this many consecutive blocks of one lane once there are two lanes or more.
 pub const MAX_LANE_RUN: u32 = 6;
 /// Median time past window.
@@ -217,5 +246,59 @@ mod warmup_tests {
         assert!(!Arc::ptr_eq(p.dataset(true, 1, 0, 5), &w), "the stacked root lane trains on root-B");
         p.data.warmup = None;
         assert!(Arc::ptr_eq(p.dataset(false, 1, 0, 1), &root_a));
+    }
+}
+
+#[cfg(test)]
+mod reorg_rule_tests {
+    use super::*;
+
+    fn w(n: u64) -> Work {
+        Work([n, 0, 0, 0])
+    }
+
+    #[test]
+    fn shallow_switch_needs_more_work_only() {
+        assert!(reorg_allowed(1, w(100), w(101)));
+        assert!(reorg_allowed(MAX_REORG, w(100), w(101)));
+        assert!(!reorg_allowed(MAX_REORG, w(100), w(100)), "a tie stays with the first seen");
+        assert!(!reorg_allowed(3, w(100), w(99)));
+    }
+
+    #[test]
+    fn deep_switch_needs_twice_the_work() {
+        let d = MAX_REORG + 1;
+        assert!(!reorg_allowed(d, w(100), w(199)), "just under 2x is refused");
+        assert!(reorg_allowed(d, w(100), w(200)), "exactly 2x is enough");
+        assert!(reorg_allowed(MAX_DEEP_REORG, w(100), w(200)));
+        assert!(!reorg_allowed(MAX_DEEP_REORG, w(100), w(150)));
+    }
+
+    #[test]
+    fn deeper_than_the_window_never_switches() {
+        assert!(!reorg_allowed(MAX_DEEP_REORG + 1, w(100), w(1_000_000)));
+        assert!(!reorg_allowed(u32::MAX, w(1), w(u64::MAX)));
+    }
+
+    /// A stranded node: 18 blocks above the fork against a network branch of 54 at the
+    /// same target. The old rule (more than 12 deep never) kept it stranded; the new one switches it.
+    #[test]
+    fn the_testnet_split_heals() {
+        let per_block = Work::of_bits(0xE180_0000).unwrap();
+        let blocks = |n: u64| (0..n).fold(Work::ZERO, |a, _| a + per_block);
+        assert!(reorg_allowed(18, blocks(18), blocks(54)));
+        assert!(!reorg_allowed(18, blocks(18), blocks(35)), "under 2x (35 vs 18) still waits");
+        assert!(reorg_allowed(18, blocks(18), blocks(36)));
+    }
+
+    #[test]
+    fn the_largest_works_do_not_wrap() {
+        // 72 blocks of the largest per-block work (target 2^23): doubling stays exact.
+        let max_block = Work::of_target(&nb_block::Target::from_bits(0x0080_0000).unwrap());
+        let ours = (0..MAX_DEEP_REORG).fold(Work::ZERO, |a, _| a + max_block);
+        let twice = ours + ours;
+        assert!(twice > ours);
+        assert!(reorg_allowed(MAX_DEEP_REORG, ours, twice));
+        assert!(!reorg_allowed(MAX_DEEP_REORG, ours, twice - Work([1, 0, 0, 0])));
     }
 }
