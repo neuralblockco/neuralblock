@@ -289,13 +289,13 @@ fn a_ledger_node_reopens_after_installing_its_sync_weights() {
 #[test]
 fn a_resync_happens_once_and_the_invalid_block_stays_refused() {
     let dir = temp_dir("es-resync-twice");
-    let blocks = Builder::new().blocks(30, 600);
+    let blocks = Builder::new().blocks(45, 600);
     let node = open_with(&dir, test_network(), false);
     for blk in &blocks {
         node.accept_block(blk.clone()).unwrap();
     }
     node.reject_block(blocks[2].id());
-    assert_eq!(node.deep_invalid(), Some(blocks[2].id()), "27 blocks deep: past the undo data");
+    assert_eq!(node.deep_invalid(), Some(blocks[2].id()), "42 blocks deep: past the undo data (37 blocks)");
     drop(node);
     let node = open_with(&dir, test_network(), false);
     assert_eq!(node.height(), 0, "the first start resyncs from genesis");
