@@ -131,7 +131,7 @@ impl std::fmt::Display for ChainError {
             ChainError::Witness { index, why } => write!(f, "input {index}: {why}"),
             ChainError::BadCoinbase(why) => write!(f, "bad coinbase: {why}"),
             ChainError::RewardTooHigh => write!(f, "coinbase pays more than the subsidy and fees"),
-            ChainError::ReorgTooDeep => write!(f, "reorganisation deeper than 72 blocks"),
+            ChainError::ReorgTooDeep => write!(f, "reorganisation deeper than 36 blocks"),
             ChainError::Conservation => write!(f, "conservation invariant violated"),
             ChainError::Genesis(why) => write!(f, "genesis: {why}"),
             ChainError::Proof(e) => write!(f, "proof: {e}"),

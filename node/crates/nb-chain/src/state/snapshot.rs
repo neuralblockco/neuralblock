@@ -372,8 +372,8 @@ impl ChainState {
             .filter_map(|e| e.file_name().to_str()?.strip_suffix(".ckpt")?.parse::<u32>().ok())
             .filter(|h| *h > 0 && *h <= height)
             .collect();
-        heights.sort_unstable_by(|a, b| b.cmp(a));
-        for h in heights {
+        heights.sort_unstable();
+        for h in heights.into_iter().rev() {
             let Ok(f) = std::fs::File::open(dir.join(format!("{h}.ckpt"))) else {
                 continue;
             };

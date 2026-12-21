@@ -1,4 +1,4 @@
-//! Reorganisations at and around `MAX_REORG` (12) and the reorg cap (twice the work up to `MAX_DEEP_REORG`, 72), in the manner of Bitcoin Core's `feature_reorg` and
+//! Reorganisations at and around `MAX_REORG` (12) and the reorg cap (twice the work up to `MAX_DEEP_REORG`, 36), in the manner of Bitcoin Core's `feature_reorg` and
 //! `rpc_invalidateblock`: exactly 12 blocks across a checkpoint, 13 refused whatever the work, a heavier branch whose
 //! last block holds an invalid transaction (the node stays on its chain and keeps extending it), and a ledger node
 //! below its sync point following a heavier branch.
@@ -114,9 +114,9 @@ fn a_deep_switch_rebuilds_from_a_checkpoint_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Deeper than MAX_DEEP_REORG (72) a branch is never followed, whatever its work: the operator resyncs.
+// Deeper than MAX_DEEP_REORG (36) a branch is never followed, whatever its work: the operator resyncs.
 #[test]
-fn a_fork_deeper_than_seventy_two_is_never_followed() {
+fn a_fork_deeper_than_the_window_is_never_followed() {
     let dir = temp_dir("reorg-73");
     let main = Builder::new().blocks(80, 600);
     let node = open(&dir);

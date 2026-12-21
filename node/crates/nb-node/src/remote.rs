@@ -1,15 +1,16 @@
-//! `--remote-replay`: a full node whose replays run on its pool's miners. Every call of the replay interface
-//! (`Evaluator`) is sent as a verification call to the pool server on its work session (the session that said
-//! `MSG_VERIFY_OK`); the pool runs it on miners it picks, keeps only answers they agree on, and answers here. The node
-//! trusts that session as it trusts its own GPU: it is the operator's pool. The pool opens it **apart from** the session
-//! it submits shares and blocks on: a submission makes the node replay through this backend, and the answer must be read
-//! by another session thread than the one waiting.
+//! `--remote-replay`: a full node whose replays run on remote verifiers. Every call of the replay interface
+//! (`Evaluator`) is sent as a verification call on the work session that said `MSG_VERIFY_OK`; the service behind it
+//! runs the call on GPU verifiers it picks, keeps only answers they agree on, and answers here. The node trusts that
+//! session as it trusts its own GPU: the operator runs it. It is opened **apart from** the session that submits shares
+//! and blocks: a submission makes the node replay through this backend, and the answer must be read by another session
+//! thread than the one waiting.
 //!
-//! The node never replays on the C reference. A refusal is confirmed by other miners on their second kernel path
-//! (`has_second_path`), and when two answers disagree a larger quorum decides by majority (`tiebreaker`). A call waits
-//! for the pool's session, is sent again after a dropped session, and is retried until an answer passes its checks (the
-//! pool retries on other miners meanwhile). The pool's miners are this node's GPU, so `--remote-replay` excludes
-//! `--gpu`.
+//! A refusal is confirmed by other verifiers on their second kernel path (`has_second_path`), and when two answers
+//! disagree a larger quorum decides by majority (`tiebreaker`). A call waits for the verification session, is sent
+//! again after a dropped session, and is retried until an answer passes its checks, unless the CPU fallback is on (the
+//! default): then a call the remote verifiers cannot answer is checked on the CPU reference engine with exactly the
+//! same result, so the node keeps following the heaviest chain while they are unavailable, and the next call tries
+//! them first again. The remote verifiers are this node's GPU, so `--remote-replay` excludes `--gpu`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -24,13 +25,13 @@ use nb_work::verify::{CallKind, MSG_VCALL, VCall, VReply, unpack_sum};
 
 use crate::miners::MinerWriter;
 
-/// How long one try of a call waits for the pool's answer before it is sent again: a block's list of thousands of shares,
+/// How long one try of a call waits for the remote answer before it is sent again: a block's list of thousands of shares,
 /// replayed by miners that also mine half the time, then its sum sent back.
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
-/// The prefix of an error the pool answered (as against a missing session, a drop or a timeout).
+/// The prefix of an error the remote verifiers answered (as against a missing session, a drop or a timeout).
 const ANSWERED: &str = "remote replay: answered: ";
 
-/// Between tries of a call, and while no pool session is attached.
+/// Between tries of a call, and while no verification session is attached.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// A call's answer: the reply and the packed sum received before it.
@@ -41,9 +42,20 @@ struct Pending {
     sum: Vec<u8>,
 }
 
-/// The remote replay backend and the pool session it uses.
+/// How many times a call is sent again after its verifiers said they lacked the call's model or bound sum (the node
+/// sends the frames after each such answer) before the CPU fallback takes the call.
+const NEED_TRIES: u64 = 4;
+
+/// The remote replay backend and the verification session it uses.
 #[derive(Default)]
 pub struct RemoteReplay {
+    /// No CPU fallback (`--no-cpu-fallback`): a call waits and is retried until the remote verifiers answer. By
+    /// default a call they cannot answer (no session, a dropped session, no answer in `CALL_TIMEOUT`, or still no
+    /// model after `NEED_TRIES`) returns an error, and the chain checks it on the CPU reference engine, with exactly
+    /// the same result; the next call tries the remote verifiers first again.
+    stall: std::sync::atomic::AtomicBool,
+    /// Calls that went to the CPU fallback (tests and status).
+    fell_back: std::sync::atomic::AtomicU64,
     endpoint: Mutex<Option<(u64, MinerWriter)>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next: Mutex<u64>,
@@ -66,13 +78,24 @@ pub fn active() -> Option<Arc<RemoteReplay>> {
 }
 
 impl RemoteReplay {
-    /// The pool session `session` can run calls (it sent `MSG_VERIFY_OK`).
-    pub fn attach(&self, session: u64, writer: MinerWriter) {
-        *self.endpoint.lock().expect("remote lock") = Some((session, writer));
-        crate::node::trace_work(&format!("remote replay: pool session {session} attached"));
+    /// Whether a call the remote verifiers cannot answer waits for them (`true`) or goes to the CPU fallback (`false`,
+    /// the default).
+    pub fn set_stall(&self, stall: bool) {
+        self.stall.store(stall, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Session `session` ended: if it was the pool, every call waiting on it fails now.
+    /// Calls that went to the CPU fallback so far.
+    pub fn fell_back(&self) -> u64 {
+        self.fell_back.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The verification session `session` can run calls (it sent `MSG_VERIFY_OK`).
+    pub fn attach(&self, session: u64, writer: MinerWriter) {
+        *self.endpoint.lock().expect("remote lock") = Some((session, writer));
+        crate::node::trace_work(&format!("remote replay: verification session {session} attached"));
+    }
+
+    /// Session `session` ended: if it was the verification session, every call waiting on it fails now.
     pub fn detach(&self, session: u64) {
         let mut e = self.endpoint.lock().expect("remote lock");
         if e.as_ref().is_some_and(|(s, _)| *s == session) {
@@ -81,7 +104,7 @@ impl RemoteReplay {
         }
     }
 
-    /// Whether the pool's verification session is attached now.
+    /// Whether the verification session is attached now.
     pub fn attached(&self) -> bool {
         self.endpoint.lock().expect("remote lock").is_some()
     }
@@ -113,7 +136,9 @@ impl RemoteReplay {
         }
     }
 
-    /// One call on `state` (named `weights_id`), with its sum unpacked when `want_sum`, retried until it succeeds.
+    /// One call on `state` (named `weights_id`), with its sum unpacked when `want_sum`. Retried until it succeeds when
+    /// the fallback is off; otherwise an error after the first failure the remote verifiers cannot recover from (the
+    /// chain then checks the call on the CPU reference engine).
     #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
@@ -127,6 +152,7 @@ impl RemoteReplay {
         want_sum: bool,
     ) -> Result<(Vec<Outcome>, Option<GradSum>), EvalError> {
         let mut tries = 0u64;
+        let mut needs = 0u64;
         loop {
             let r = self
                 .try_once(kind, sign, round, state, weights_id, items, bind)
@@ -134,7 +160,7 @@ impl RemoteReplay {
             match r {
                 Ok(x) => return Ok(x),
                 // A running sum the answerer does not hold (it joined after the round began): no point waiting. The
-                // caller replays the list afresh (`add_to_sum`, still on the pool's miners), as for a device.
+                // caller replays the list afresh (`add_to_sum`, still on the remote verifiers), as for a device.
                 Err(e)
                     if matches!(kind, CallKind::ResidentAdd | CallKind::ResidentList)
                         && e.0.starts_with(ANSWERED)
@@ -144,8 +170,23 @@ impl RemoteReplay {
                 }
                 Err(e) => {
                     tries += 1;
+                    let stall = self.stall.load(std::sync::atomic::Ordering::Relaxed);
+                    // A verifier that lacked the model or sum was sent the frames by `try_once`: worth a few more tries.
+                    let need =
+                        e.0.starts_with(ANSWERED) && nb_work::verify::parse_need(&e.0[ANSWERED.len()..]).is_some();
+                    if need {
+                        needs += 1;
+                    }
+                    if !stall && (!need || needs >= NEED_TRIES) {
+                        self.fell_back.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::node::trace_work(&format!("remote replay: {}: checked on the CPU instead", e.0));
+                        return Err(e);
+                    }
                     if tries == 1 || tries.is_multiple_of(60) {
-                        crate::node::trace_work(&format!("remote replay: {} (try {tries}, waiting for the pool)", e.0));
+                        crate::node::trace_work(&format!(
+                            "remote replay: {} (try {tries}, waiting for the remote verifiers)",
+                            e.0
+                        ));
                     }
                     std::thread::sleep(RETRY);
                 }
@@ -170,7 +211,7 @@ impl RemoteReplay {
             .expect("remote lock")
             .as_ref()
             .map(|(_, w)| w.clone())
-            .ok_or_else(|| EvalError("remote replay: no pool session".into()))?;
+            .ok_or_else(|| EvalError("remote replay: no verification session".into()))?;
         let id = {
             let mut n = self.next.lock().expect("remote lock");
             *n += 1;
@@ -293,7 +334,8 @@ impl Evaluator for RemoteReplay {
         self.sum_of_kind(CallKind::AddToSum, state, weights_id, items, sign, bind, sum)
     }
 
-    /// Always: calls wait for the pool rather than fail, so the node never turns to its C reference.
+    /// Always: a call the remote verifiers cannot answer waits for them, or with the CPU fallback (the default) returns
+    /// an error so the chain checks it on the reference engine; the backend itself is never taken out of service.
     fn in_service(&self) -> bool {
         true
     }
@@ -302,7 +344,7 @@ impl Evaluator for RemoteReplay {
         crate::node::trace_work(&format!("remote replay: two answers disagreed ({why}); a larger quorum decides"));
     }
 
-    /// The second path: other miners than the first answer's, on their GPUs' other kernel path (the pool picks them).
+    /// The second path: other miners than the first answer's, on their GPUs' other kernel path (the service picks them).
     fn has_second_path(&self) -> bool {
         true
     }
@@ -329,12 +371,13 @@ impl Evaluator for RemoteReplay {
         self.sum_of_kind(CallKind::AddToSumSecond, state, weights_id, items, sign, bind, sum)
     }
 
-    /// When the two paths disagree, a larger quorum of the pool's miners decides by majority: never the C reference.
+    /// When the two paths disagree, a larger quorum of remote verifiers decides by majority (the reference engine only
+    /// when they cannot answer and the CPU fallback is on).
     fn tiebreaker(&self) -> Option<Arc<dyn Evaluator>> {
         Some(Arc::new(Tiebreak(remote())))
     }
 
-    // Running sums per round live with the replay service (a pool keeps them on committees of its miners): each committee's members keep the
+    // Running sums per round live with the replay service (kept on committees of its verifiers): each committee's members keep the
     // sum of their slice of the round's shares on their GPUs; a block's list is reconciled there.
     fn has_resident_sums(&self) -> bool {
         true
@@ -378,7 +421,7 @@ impl Evaluator for RemoteReplay {
     }
 }
 
-/// The decider of a remote-replay node: every call answered by a larger quorum of the pool's miners, by majority. It
+/// The decider of a remote-replay node: every call answered by a larger quorum of remote verifiers, by majority. It
 /// is final, as the reference engine is for a device: its refusals need no confirmation.
 pub struct Tiebreak(pub Arc<RemoteReplay>);
 

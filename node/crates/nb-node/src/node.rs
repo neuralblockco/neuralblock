@@ -973,9 +973,8 @@ impl Node {
             // blocks, at least twice the work of the blocks replaced; never deeper.
             let allowed = fork_height(&inner, &id).is_some_and(|f| {
                 let fork_work = inner.block_work.get(&inner.state.id_at(f)).copied();
-                fork_work.is_some_and(|fw| {
-                    reorg_allowed(inner.state.height().saturating_sub(f), best_work - fw, work - fw)
-                })
+                fork_work
+                    .is_some_and(|fw| reorg_allowed(inner.state.height().saturating_sub(f), best_work - fw, work - fw))
             });
             if work <= best_work || !allowed {
                 return Ok(BlockOutcome::Side { height });

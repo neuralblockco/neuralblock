@@ -17,7 +17,7 @@ pub const COINBASE_MATURITY: u32 = 200;
 pub const MAX_REORG: u32 = 12;
 /// A node never disconnects more blocks than this; between `MAX_REORG` and this depth a branch needs
 /// `DEEP_REORG_FACTOR` times the work of the blocks it replaces.
-pub const MAX_DEEP_REORG: u32 = 72;
+pub const MAX_DEEP_REORG: u32 = 36;
 /// How much more work since the fork a branch needs to replace more than `MAX_REORG` blocks.
 pub const DEEP_REORG_FACTOR: u32 = 2;
 
@@ -25,7 +25,7 @@ pub const DEEP_REORG_FACTOR: u32 = 2;
 /// would be disconnected, `ours` is their cumulative block work and `theirs` that of the branch's blocks above the
 /// fork. More work is always needed (ties stay with the first seen); a switch of more than `MAX_REORG` blocks needs
 /// at least `DEEP_REORG_FACTOR` times the work, and one of more than `MAX_DEEP_REORG` blocks never happens (the
-/// operator resyncs). Exact integer arithmetic: `ours` covers at most 72 blocks of at most 2^233 work each, so the
+/// operator resyncs). Exact integer arithmetic: `ours` covers at most 36 blocks of at most 2^233 work each, so the
 /// multiple cannot wrap.
 pub fn reorg_allowed(depth: u32, ours: Work, theirs: Work) -> bool {
     if theirs <= ours {
@@ -293,7 +293,7 @@ mod reorg_rule_tests {
 
     #[test]
     fn the_largest_works_do_not_wrap() {
-        // 72 blocks of the largest per-block work (target 2^23): doubling stays exact.
+        // MAX_DEEP_REORG blocks of the largest per-block work (target 2^23): doubling stays exact.
         let max_block = Work::of_target(&nb_block::Target::from_bits(0x0080_0000).unwrap());
         let ours = (0..MAX_DEEP_REORG).fold(Work::ZERO, |a, _| a + max_block);
         let twice = ours + ours;

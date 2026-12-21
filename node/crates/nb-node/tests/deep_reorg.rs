@@ -1,5 +1,5 @@
 //! Deep reorganisations under the reorg cap (the consensus rules): a branch that replaces more than `MAX_REORG` (12)
-//! blocks needs at least twice their work, and none replaces more than `MAX_DEEP_REORG` (72): a node stranded on its
+//! blocks needs at least twice their work, and none replaces more than `MAX_DEEP_REORG` (36): a node stranded on its
 //! own branch (its checks stalled while the network went on) returns to the heavier network chain.
 //! Every case here must hold on mainnet: the window's edges, a deep switch leaving exactly the state of a node that
 //! only saw the winning branch, a heavy branch with an invalid block, restarts on both sides of a switch, missing and
@@ -82,37 +82,37 @@ fn with_bad_tx(b: &Builder) -> Block {
     demo::unmined(&b.state, 0, vec![junk], vec![], 601)
 }
 
-// The deepest allowed switch: 72 blocks replaced by exactly twice their work (144 blocks); one block less is refused.
+// The deepest allowed switch: 36 blocks replaced by exactly twice their work (72 blocks); one block less is refused.
 #[test]
-fn exactly_seventy_two_deep_switches_at_exactly_twice_the_work() {
-    let dir = temp_dir("deep-72");
-    let main = Builder::new().blocks(80, 600);
+fn exactly_thirty_six_deep_switches_at_exactly_twice_the_work() {
+    let dir = temp_dir("deep-36");
+    let main = Builder::new().blocks(44, 600);
     let node = open(&dir);
     accept_all(&node, &main);
-    let network = Builder::on(&main[..8]).blocks(144, 601);
-    feed_side(&node, &network[..143]);
-    assert_eq!(node.tip_id(), main[79].id(), "143 against 72: under twice the work");
-    let out = node.accept_block(network[143].clone()).unwrap();
-    assert_eq!(out, BlockOutcome::Reorged { height: 152, disconnected: 72, connected: 144 });
-    assert_eq!(fingerprint(&node), fresh_fingerprint("deep-72-fresh", &[&main[..8], &network[..]].concat()));
+    let network = Builder::on(&main[..8]).blocks(72, 601);
+    feed_side(&node, &network[..71]);
+    assert_eq!(node.tip_id(), main[43].id(), "71 against 36: under twice the work");
+    let out = node.accept_block(network[71].clone()).unwrap();
+    assert_eq!(out, BlockOutcome::Reorged { height: 80, disconnected: 36, connected: 72 });
+    assert_eq!(fingerprint(&node), fresh_fingerprint("deep-36-fresh", &[&main[..8], &network[..]].concat()));
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
 
-// One block past the window: 73 blocks to replace, never, even with far more than twice the work.
+// One block past the window: 37 blocks to replace, never, even with far more than twice the work.
 #[test]
-fn seventy_three_deep_is_refused_whatever_the_work() {
-    let dir = temp_dir("deep-73");
-    let main = Builder::new().blocks(81, 600);
+fn thirty_seven_deep_is_refused_whatever_the_work() {
+    let dir = temp_dir("deep-37");
+    let main = Builder::new().blocks(45, 600);
     let node = open(&dir);
     accept_all(&node, &main);
     let before = fingerprint(&node);
-    let network = Builder::on(&main[..8]).blocks(200, 601);
+    let network = Builder::on(&main[..8]).blocks(120, 601);
     feed_side(&node, &network);
-    assert_eq!(fingerprint(&node), before, "a fork 73 deep is never reorganised to");
+    assert_eq!(fingerprint(&node), before, "a fork 37 deep is never reorganised to");
     // The node keeps working on its own chain.
     let next = Builder::on(&main).next(600);
-    assert!(matches!(node.accept_block(next), Ok(BlockOutcome::Connected { height: 82 })));
+    assert!(matches!(node.accept_block(next), Ok(BlockOutcome::Connected { height: 46 })));
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -162,7 +162,7 @@ fn a_heavy_deep_branch_with_an_invalid_block_never_wins() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// A restart before the switch (the undo data of 18 blocks comes from the state file, which now carries up to 73) and
+// A restart before the switch (the undo data of 18 blocks comes from the state file, which carries up to 37) and
 // a restart after it (the node reopens on the new chain).
 #[test]
 fn deep_switches_survive_restarts_on_both_sides() {
@@ -338,8 +338,8 @@ fn old_checkpoint_files_are_removed() {
         .collect();
     heights.sort_unstable();
     // Checkpoints 192 and 180 are in memory. The last file was written when 192 arrived (168 left memory), which
-    // removed the files below 192 - 84 = 108: files 108 .. 168 remain.
-    assert_eq!(heights, vec![108, 120, 132, 144, 156, 168], "files: {heights:?}");
+    // removed the files below 192 - (36 + 12) = 144: files 144, 156 and 168 remain.
+    assert_eq!(heights, vec![144, 156, 168], "files: {heights:?}");
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
