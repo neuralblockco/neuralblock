@@ -54,14 +54,19 @@ fn the_miner_finds_blocks_and_the_next_block_lists_its_shares() {
     assert!(wait_for(|| node.height() >= 6, 300), "the chain stopped at height {}", node.height());
     // A new tip's job goes out at once with no share list; the job listing the round's shares follows when its
     // template is ready, a second or two later (it is built off the node lock). A block found in between lists no
-    // shares. Keep mining until some block lists its parent's winner, so the listing itself is always exercised.
+    // shares. Keep mining until some block below the tip lists its parent's winner: the listing is exercised, and the
+    // tip's model has been stepped with that list (a block's model is its parent's, stepped with the parent's list).
     let lists_a_winner = || {
-        (2..=node.height()).any(|h| {
+        (2..node.height()).any(|h| {
             let (p, b) = (node.block_at(h - 1).unwrap(), node.block_at(h).unwrap());
             b.shares.contains(&nb_chain::ShareRecord::of_header(&p.header))
         })
     };
-    assert!(wait_for(lists_a_winner, 300), "no block listed its parent's winner by height {}", node.height());
+    assert!(
+        wait_for(lists_a_winner, 300),
+        "no block below the tip listed its parent's winner by height {}",
+        node.height()
+    );
     let stats = miner.stats().clone();
     assert!(wait_for(|| stats.accepted.load(Ordering::Relaxed) >= 5, 60));
     assert_eq!(stats.rejected.load(Ordering::Relaxed), 0, "no solution was refused");
