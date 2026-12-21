@@ -82,7 +82,7 @@ cargo build --release -p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpumi
 ./target/release/nb-wallet --testnet new                                                    # a tneu1q... address
 ./target/release/nb-node --run --testnet --lanes ../lanes --gpu 0 --miner-lock <lock> # full node, replay on GPU 0
 ./target/release/nb-node --run --testnet --lanes ../lanes --ledger # ledger node, no GPU
-./target/release/nb-miner-gpu --node 127.0.0.1:17351 --data ../lanes --devices all
+./target/release/nb-miner-gpu --node 127.0.0.1:17351 --data ../lanes   # every GPU by default; --devices 0,1 picks some
 ```
 
 Prebuilt binaries are attached to each release: the plain build (node, wallet, CPU miner) for Linux, macOS and Windows,
