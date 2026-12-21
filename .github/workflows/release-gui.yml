@@ -1,9 +1,9 @@
 name: release-gui
 
-# Builds the NeuralBlock Wallet installers for a draft release of this repository and attaches them to it: the
-# wallet's source from neuralblockco/neuralblock-wallet, and the embedded ledger node (nb-node) and the wallet core
-# (nb_wasm.wasm) taken from the release itself, checked against its SHA256SUMS. Then SHA256SUMS is written again over
-# every file of the release (an earlier signature no longer matches it and is removed). Unsigned installers.
+# Builds NeuralBlock Wallet installers for a draft release of this repository and attaches them to it: the wallet's
+# source from neuralblockco/neuralblock-wallet; the embedded ledger node (nb-node) and the wallet core (nb_wasm.wasm)
+# from the release itself, checked against its SHA256SUMS. Then SHA256SUMS is written again over every file of the
+# release, and a signature of the earlier SHA256SUMS is removed. Unsigned installers.
 on:
   workflow_dispatch:
     inputs:
@@ -24,8 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Both Mac chips on one Intel runner: the app has no native modules, electron-builder fetches each Electron.
-          - { os: macos-15-intel, name: mac, args: "--mac dmg --arm64 --x64" }
+          - { os: macos-15-intel, name: mac-x64, args: "--mac dmg --x64" }
           - { os: windows-latest, name: win, args: "--win nsis portable --x64" }
           - { os: ubuntu-latest, name: linux, args: "--linux AppImage deb --x64" }
     runs-on: ${{ matrix.os }}
@@ -44,25 +43,21 @@ jobs:
         shell: bash
         run: |
           case "${{ matrix.name }}" in
-            mac)   pats="-p neuralblock-$TAG-macos-arm64.tar.gz -p neuralblock-$TAG-macos-x86_64.tar.gz" ;;
-            win)   pats="-p neuralblock-$TAG-windows-x86_64.zip" ;;
-            linux) pats="-p neuralblock-$TAG-linux-x86_64.tar.gz" ;;
+            mac-x64) a=neuralblock-$TAG-macos-x86_64.tar.gz ;;
+            win)     a=neuralblock-$TAG-windows-x86_64.zip ;;
+            linux)   a=neuralblock-$TAG-linux-x86_64.tar.gz ;;
           esac
-          mkdir -p rel && gh release download "$TAG" --repo neuralblockco/neuralblock -D rel $pats -p nb_wasm.wasm -p SHA256SUMS
+          mkdir -p rel && gh release download "$TAG" --repo "${{ github.repository }}" -D rel -p "$a" -p nb_wasm.wasm -p SHA256SUMS
           (cd rel && { sha256sum -c SHA256SUMS --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS --ignore-missing; })
           cp rel/nb_wasm.wasm wallets/core-js/nb_wasm.wasm
           d=wallets/gui/packages/desktop/resources/bin
           case "${{ matrix.name }}" in
-            mac)   mkdir -p $d/mac-arm64 $d/mac-x64
-                   tar -xzf rel/neuralblock-$TAG-macos-arm64.tar.gz -C $d/mac-arm64 ./nb-node
-                   tar -xzf rel/neuralblock-$TAG-macos-x86_64.tar.gz -C $d/mac-x64 ./nb-node
-                   echo "NB_NODE_BIN=$PWD/$d/mac-x64/nb-node" >> "$GITHUB_ENV" ;;
-            win)   mkdir -p $d/win-x64 && unzip -o -j rel/neuralblock-$TAG-windows-x86_64.zip nb-node.exe -d $d/win-x64
-                   echo "NB_NODE_BIN=$PWD/$d/win-x64/nb-node.exe" >> "$GITHUB_ENV" ;;
-            linux) mkdir -p $d/linux-x64 && tar -xzf rel/neuralblock-$TAG-linux-x86_64.tar.gz -C $d/linux-x64 ./nb-node
-                   echo "NB_NODE_BIN=$PWD/$d/linux-x64/nb-node" >> "$GITHUB_ENV" ;;
+            mac-x64) mkdir -p $d/mac-x64 && tar -xzf rel/$a -C $d/mac-x64 ./nb-node && bin=$d/mac-x64/nb-node ;;
+            win)     mkdir -p $d/win-x64 && unzip -o -j rel/$a nb-node.exe -d $d/win-x64 && bin=$d/win-x64/nb-node.exe ;;
+            linux)   mkdir -p $d/linux-x64 && tar -xzf rel/$a -C $d/linux-x64 ./nb-node && bin=$d/linux-x64/nb-node ;;
           esac
-          find $d -type f | xargs ls -la
+          echo "NB_NODE_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+          ls -la "$bin"
       - name: Wallet core
         shell: bash
         run: cd wallets/core-js && npm ci && npm run build
@@ -75,10 +70,8 @@ jobs:
       - name: Attach to the draft release
         shell: bash
         run: |
-          ls -la wallets/gui/packages/desktop/release/
-          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
-            $(ls wallets/gui/packages/desktop/release/*.dmg wallets/gui/packages/desktop/release/*.exe \
-                 wallets/gui/packages/desktop/release/*.AppImage wallets/gui/packages/desktop/release/*.deb 2>/dev/null)
+          cd wallets/gui/packages/desktop/release && ls -la
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber $(ls *.dmg *.exe *.AppImage *.deb 2>/dev/null)
 
   sums:
     needs: package
