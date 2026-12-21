@@ -26,7 +26,8 @@ jobs:
         include:
           - { os: macos-15-intel, name: mac-x64, args: "--mac dmg --x64" }
           - { os: windows-latest, name: win, args: "--win nsis portable --x64" }
-          - { os: ubuntu-latest, name: linux, args: "--linux AppImage deb --x64" }
+          # The deb format needs a homepage in the app's metadata: supplied here, so the wallet source stays as it is.
+          - { os: ubuntu-latest, name: linux, args: "--linux AppImage deb --x64 -c.extraMetadata.homepage=https://neuralblockco.fun" }
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -53,7 +54,7 @@ jobs:
           d=wallets/gui/packages/desktop/resources/bin
           case "${{ matrix.name }}" in
             mac-x64) mkdir -p $d/mac-x64 && tar -xzf rel/$a -C $d/mac-x64 ./nb-node && bin=$d/mac-x64/nb-node ;;
-            win)     mkdir -p $d/win-x64 && unzip -o -j rel/$a nb-node.exe -d $d/win-x64 && bin=$d/win-x64/nb-node.exe ;;
+            win)     mkdir -p $d/win-x64 && 7z e -y rel/$a nb-node.exe -o$d/win-x64 >/dev/null && bin=$d/win-x64/nb-node.exe ;;
             linux)   mkdir -p $d/linux-x64 && tar -xzf rel/$a -C $d/linux-x64 ./nb-node && bin=$d/linux-x64/nb-node ;;
           esac
           echo "NB_NODE_BIN=$PWD/$bin" >> "$GITHUB_ENV"
