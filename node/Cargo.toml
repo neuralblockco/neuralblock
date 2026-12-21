@@ -1,0 +1,17 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+# Workspace of the node. nb-pow compiles the C reference of the proof of work
+# (pow/ref), the only copy of that code. nb-codec, nb-block and nb-difficulty
+# are consensus primitives; nb-chain holds the rules and builds on them.
+[workspace]
+members = ["crates/nb-codec", "crates/nb-block", "crates/nb-difficulty", "crates/nb-pow", "crates/nb-tx", "crates/nb-keystore", "crates/nb-wasm", "crates/nb-chain", "crates/nb-work", "crates/nb-store", "crates/nb-json", "crates/nb-wallet", "crates/nb-node", "crates/nb-seeder", "crates/nb-cpuminer", "crates/nb-gpuminer", "crates/nb-infer"]
+resolver = "3"
+
+# Shared by all member crates.
+[workspace.package]
+version = "1.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Every unsafe block states why it is sound (a `// SAFETY:` comment); CI runs clippy with warnings as errors.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

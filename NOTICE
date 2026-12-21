@@ -1,0 +1,7 @@
+NeuralBlock
+Copyright 2026 The NeuralBlock contributors
+
+This product includes software derived from NEB (Neural Engine Byte),
+https://github.com/SilasEigen/neb, commit 7605ba51, licensed under the
+Apache License, Version 2.0. Files derived from NEB that have been modified
+carry a notice stating that they were changed.

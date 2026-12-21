@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.pyc
+*.tmp
+.venv/
+venv/
+
+# Build outputs (C reference, Rust node, CUDA)
+build/
+target/
+*.o
+*.so
+*.dylib
+
+*.pt
+*.u16
+runs/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local secrets
+.env
+node/target/
+build/
+__pycache__/
+*.o
+*.obj
+*.exe
+*.exp
+*.lib
+science/kbonus/data/
+science/tess-faint/data/
+
+# Treasury and other private keys: never committed
+keys/
+.venv-data/
+lanes/
+
+# Internal design and research documents: kept locally, never committed
+docs/
+
+# Wallets (JavaScript builds; the wasm module is built from node/)
+node_modules/
+
+# Third-party design captures: reference only, never committed
+explorer/design-reference/
+website/design-reference/
+# Pool code before rebranding
+pool/
