@@ -331,14 +331,36 @@ static void lin1(int T, int K, int N, const int16_t *x, const int32_t *Ex, const
 }
 
 /* ---------------------------------------------------------------- engine API */
+#ifdef NHC_X86
+#include <cpuid.h>
+/* The CPU's features from cpuid, and whether the operating system saves the registers they use (xgetbv, XCR0), read
+ * directly: GCC, Clang, Apple Clang and MinGW all provide <cpuid.h>, while __builtin_cpu_supports needs a compiler
+ * runtime Apple's toolchain does not ship. This only chooses the path; every path is checked against the reference. */
+static unsigned long long nhc_xcr0(void) {
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long)hi << 32) | lo;
+}
+static unsigned nhc_x86_paths(void) {
+    unsigned a, b, c, d, m = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+    const int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1;
+    if (!osxsave || !avx) return 0;
+    const unsigned long long xcr0 = nhc_xcr0();
+    const int ymm_os = (xcr0 & 0x6) == 0x6;    /* SSE and AVX state */
+    const int zmm_os = (xcr0 & 0xE6) == 0xE6;  /* plus the opmask and the upper ZMM state */
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    if (ymm_os && ((b >> 5) & 1)) m |= 1u << NHC_AVX2;                                   /* AVX2 */
+    if (zmm_os && ((b >> 16) & 1) && ((b >> 30) & 1)) m |= 1u << NHC_AVX512;             /* AVX-512F and BW */
+    if (((m >> NHC_AVX512) & 1) && ((c >> 11) & 1)) m |= 1u << NHC_AVX512VNNI;            /* AVX-512 VNNI */
+    return m;
+}
+#endif
 /* The paths this CPU runs: bit p set for path p (the scalar path always). */
 unsigned nhc_paths(void) {
     unsigned m = 1u << NHC_SCALAR;
 #ifdef NHC_X86
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) m |= 1u << NHC_AVX2;
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) m |= 1u << NHC_AVX512;
-    if ((m >> NHC_AVX512) & 1 && __builtin_cpu_supports("avx512vnni")) m |= 1u << NHC_AVX512VNNI;
+    m |= nhc_x86_paths();
 #endif
 #ifdef NHC_ARM
     m |= 1u << NHC_NEON;
