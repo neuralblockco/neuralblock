@@ -1,0 +1,58 @@
+name: release-assets
+
+# Attaches the release files of a finished CI run (built from the tagged commit) to an existing draft release, packed
+# as the release job packs them, then writes SHA256SUMS over every file of the release (files uploaded separately
+# included). Started by hand: run_id is the CI run, tag the draft release's tag.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run whose release builds to attach
+        required: true
+      tag:
+        description: Tag of the draft release
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: The run built the tagged commit
+        run: |
+          run_sha=$(gh api repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }} --jq .head_sha)
+          tag_sha=$(gh api repos/${{ github.repository }}/commits/$TAG --jq .sha)
+          echo "run $run_sha, tag $tag_sha"
+          [ "$run_sha" = "$tag_sha" ] || { echo "the run did not build the tagged commit"; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: artifacts
+      - name: Pack per platform and attach
+        shell: bash
+        run: |
+          mkdir -p out
+          for d in artifacts/neuralblock-*; do
+            p=${d#artifacts/neuralblock-}
+            chmod +x "$d"/* 2>/dev/null || true
+            if [[ $p == windows-* ]]; then (cd "$d" && zip -q -9 "../../out/neuralblock-$TAG-$p.zip" *)
+            else tar -C "$d" -czf "out/neuralblock-$TAG-$p.tar.gz" .; fi
+          done
+          cp artifacts/nb-wasm/nb_wasm.wasm out/
+          ls -la out
+          gh release upload "$TAG" out/* --repo "${{ github.repository }}" --clobber
+      - name: SHA256SUMS over every file of the release
+        shell: bash
+        run: |
+          mkdir -p all && cd all
+          gh release download "$TAG" --repo "${{ github.repository }}" --skip-existing
+          rm -f SHA256SUMS SHA256SUMS.minisig2
+          sha256sum * | tee ../SHA256SUMS
+          cd .. && gh release upload "$TAG" SHA256SUMS --repo "${{ github.repository }}" --clobber
