@@ -9,7 +9,7 @@ license.workspace = true
 nb-codec = { path = "../nb-codec" }
 blake3 = "1"
 # ML-DSA-65 (FIPS 204), pure Rust: the post-quantum lock type 3
-fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65"] }
 
 [lints]
 workspace = true
