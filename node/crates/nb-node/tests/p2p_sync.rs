@@ -412,7 +412,7 @@ fn a_dialled_peer_is_visible_by_address() {
 }
 
 // New blocks are announced with their headers (BIP 130): a peer's height follows them, not only the height it had at
-// the handshake (L4 runs, 2026-12-19/20: a ledger node far behind never learned how far, so it never took a sync point).
+// the handshake (seen in testnet runs: a ledger node far behind never learned how far, so it never took a sync point).
 #[test]
 fn a_peers_height_follows_its_announced_headers() {
     let dir_a = temp_dir("hdr-a");
