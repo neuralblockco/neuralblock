@@ -305,10 +305,20 @@ impl Network {
         }
     }
 
-    /// Public relays dialled when a node is given no `--connect`, no `--seed` and no `--no-seeds`. Set once
-    /// long-running seed nodes exist.
+    /// Peers dialled when a node is given no `--connect`, no `--seed` and no `--no-seeds`: the DNS seeds (each name
+    /// answers with several reachable nodes, and every address is dialled), then two long-running public nodes in
+    /// case the DNS seeds cannot be reached.
     pub fn default_seeds(self) -> &'static [&'static str] {
-        &[]
+        match self {
+            Network::Mainnet => &[],
+            Network::Testnet => &[
+                "seed1.neuralblockco.fun:17350",
+                "seed2.neuralblockco.fun:17350",
+                "node.neuralblockco.fun:17350",
+                "node2.neuralblockco.fun:17350",
+            ],
+            Network::Regtest => &[],
+        }
     }
 
     fn genesis_time(self) -> u64 {

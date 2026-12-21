@@ -53,8 +53,9 @@ The Docker images do this by themselves (below).
 
 ## Peers
 
-A node with no `--connect` or `--seed` dials the testnet's seed addresses. Until they are built into a release, start
-with the addresses given in the launch announcement: `--seed <host>:17350` (repeatable), or `NB_SEEDS` with Docker.
+A node with no `--connect` or `--seed` finds its peers by itself: it dials the DNS seeds `seed1.neuralblockco.fun` and
+`seed2.neuralblockco.fun` (each answers with several reachable nodes), and the public nodes `node.neuralblockco.fun` and
+`node2.neuralblockco.fun`, all on port 17350. `--seed <host>:17350` (repeatable; `NB_SEEDS` with Docker) adds others.
 
 ## Quick start with Docker
 
@@ -62,7 +63,6 @@ with the addresses given in the launch announcement: `--seed <host>:17350` (repe
 git clone https://github.com/neuralblockco/neuralblock.git neuralblock && cd neuralblock
 export NB_NETWORK=testnet NB_P2P_PORT=17350 NB_WORK_PORT=17351 NB_RPC_PORT=17352
 export NB_MINER_ADDRESS=tneu1q...          # make one with: docker run --rm nb-node:local nb-wallet --testnet new
-export NB_SEEDS=<seed host>:17350          # from the launch announcement, until seeds are built in
 B=https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve
 export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst"
 export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec"
@@ -80,8 +80,8 @@ cd node
 cargo build --release                                   # node, wallet, CPU miner (ledger nodes need nothing more)
 cargo build --release -p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpuminer/cuda   # full node + GPU miner (CUDA 12.8 or 12.9)
 ./target/release/nb-wallet --testnet new                                                    # a tneu1q... address
-./target/release/nb-node --run --testnet --lanes ../lanes --gpu 0 --miner-lock <lock> --seed <host>:17350   # full node, replay on GPU 0
-./target/release/nb-node --run --testnet --lanes ../lanes --ledger --seed <host>:17350                     # ledger node, no GPU
+./target/release/nb-node --run --testnet --lanes ../lanes --gpu 0 --miner-lock <lock> # full node, replay on GPU 0
+./target/release/nb-node --run --testnet --lanes ../lanes --ledger # ledger node, no GPU
 ./target/release/nb-miner-gpu --node 127.0.0.1:17351 --data ../lanes --devices all
 ```
 

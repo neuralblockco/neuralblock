@@ -688,7 +688,14 @@ mod tests {
         for bad in ["seed.example.org", "seed:", ":3440", "seed:port", "seed:70000", "seed:0", "see d:3440", ""] {
             assert!(!is_target(bad), "{bad}");
         }
-        assert!(Network::Mainnet.default_seeds().iter().all(|s| is_target(s)), "the default seeds are HOST:PORT");
+        for net in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            let port = format!(":{}", net.ports().0);
+            for s in net.default_seeds() {
+                assert!(is_target(s), "the default seeds are HOST:PORT: {s}");
+                assert!(s.ends_with(&port), "a default seed uses its network's P2P port: {s}");
+            }
+        }
+        assert!(Network::Testnet.default_seeds().len() >= 2, "the testnet has default seeds");
     }
 
     #[test]
