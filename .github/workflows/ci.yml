@@ -217,8 +217,9 @@ jobs:
           - { os: ubuntu-latest, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, name: linux-arm64 }
           - { os: macos-latest, name: macos-arm64 }
-          # Intel Macs: cross-built on the Apple-silicon runner (the Xcode toolchain targets both)
-          - { os: macos-latest, name: macos-x86_64, target: x86_64-apple-darwin }
+          # Intel Macs: built natively on an Intel runner (a cross-build from Apple silicon does not link the
+          # compiler runtime that the CPU engine's feature detection uses)
+          - { os: macos-15-intel, name: macos-x86_64 }
           # Windows is cross-built on Linux with MinGW-w64 GCC (the consensus C needs __int128 and POSIX threads)
           - { os: ubuntu-latest, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
