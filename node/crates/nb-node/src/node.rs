@@ -217,10 +217,6 @@ pub struct Node {
     pub(crate) held_back: Arc<std::sync::atomic::AtomicBool>,
     /// The maximum tip age of the initial sync, seconds (`catchup`; `--max-tip-age`).
     pub(crate) max_tip_age: Arc<std::sync::atomic::AtomicU64>,
-    /// When a peer first completed its handshake, and how long the node then waits for its other peers before it may
-    /// leave the initial sync (`catchup`).
-    pub(crate) first_peer_at: Arc<Mutex<Option<std::time::Instant>>>,
-    pub(crate) sync_settle_ms: Arc<std::sync::atomic::AtomicU64>,
     /// One replay of states from a checkpoint at a time, and the last one's result (the parent id and its states): a
     /// replay at S6 holds two full states and allocates a gradient sum, a model copy and a bound sum per block (several
     /// GB), so replays running side by side (one per session or submission) could exhaust the host memory.
@@ -504,8 +500,6 @@ impl Node {
             caught_up: Arc::default(),
             held_back: Arc::default(),
             max_tip_age: Arc::new(catchup::MAX_TIP_AGE.into()),
-            first_peer_at: Arc::default(),
-            sync_settle_ms: Arc::new((catchup::SYNC_SETTLE_SECS * 1000).into()),
             replayed: Arc::default(),
         })
     }

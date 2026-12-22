@@ -179,18 +179,14 @@ fn below_the_last_checkpoint_a_node_gives_no_work_even_with_a_recent_tip() {
     let dir = temp_dir("ckpt-gate");
     let node = open_with(&dir, network_with(&main, &[10]), false);
     node.set_catchup_gate(true);
-    node.set_sync_settle(std::time::Duration::from_secs(1));
     accept_all(&node, &main[..9]);
     let t = tip_time(&node);
     let why = node.behind(t + 60).expect("below the last checkpoint: held");
     assert!(why.contains("below the last checkpoint (10)"), "{why}");
     assert!(node.make_job(demo::MINER_LOCK, 0, t + 60).is_err());
     accept_all(&node, &main[9..]);
-    // Past it, with a peer at the same height: work.
-    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
-    let peer = common::wire::connect(&node, p2p.addr, 1, node.height());
-    assert!(common::wait_for(|| node.behind(tip_time(&node) + 60).is_none(), 10), "past it: work");
-    drop((peer, p2p));
+    // Past it: work (peer heights play no part).
+    assert_eq!(node.behind(tip_time(&node) + 60), None, "past it: work");
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }

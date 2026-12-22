@@ -243,31 +243,6 @@ impl PeerSet {
             .unwrap_or(0)
     }
 
-    /// The peers that completed the handshake.
-    pub fn handshaken(&self) -> usize {
-        self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake).count()
-    }
-
-    /// The height to sync to for a node at height `own`: the lowest height that more than half of the distinct
-    /// handshaken peers at or above `own` reach (`own` when there are none), so the node has reached it only when more
-    /// than half of them are within reach. Sessions with the same `version` nonce are one node (an inbound and an
-    /// outbound connection to the same peer), counted once at its highest height. Peers below `own` are syncing
-    /// themselves and say nothing about whether the node is behind. With two distinct peers both must be reached; with
-    /// three, one peer showing more than the rest (a claim, or a branch of its own) does not hold the node. Heights
-    /// above `cap` (more blocks than the chain can have by now) are claims nobody can back and are not counted.
-    pub fn sync_height(&self, own: u32, cap: u32) -> u32 {
-        let mut by_node: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-        for e in self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake) {
-            // a nonce of 0 is unknown: the session counts on its own
-            let key = if e.info.nonce == 0 { u64::MAX - e.info.id } else { e.info.nonce };
-            let h = by_node.entry(key).or_insert(0);
-            *h = (*h).max(e.info.height);
-        }
-        let mut heights: Vec<u32> = by_node.into_values().filter(|h| *h >= own && *h <= cap).collect();
-        heights.sort_unstable_by(|a, b| b.cmp(a));
-        heights.get(heights.len().saturating_sub(1) / 2).copied().unwrap_or(own)
-    }
-
     /// Whether session `id` said it is a full node.
     pub(crate) fn is_full(&self, id: u64) -> bool {
         self.peers.lock().expect("peer lock").get(&id).is_some_and(|e| e.info.full)

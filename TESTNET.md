@@ -86,9 +86,7 @@ cargo build --release -p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpumi
 ```
 
 A solo miner gets no work while its node is still syncing (as Bitcoin Core): until the node's tip is at most 24 hours
-old, it has passed the release's last checkpoint, it is connected to at least one peer, and it is within one block of the
-height most of its peers show. The
-node logs `mining work held: ...` and `getinfo` shows the reason in `workheld`; work starts by itself once the node has
+old and it has passed the release's last checkpoint. The node logs `mining work held: ...` and `getinfo` shows the reason in `workheld`; work starts by itself once the node has
 caught up. `--mine-while-behind` overrides this (only for a network whose miners all stopped for more than a day).
 
 Prebuilt binaries are attached to each release: the plain build (node, wallet, CPU miner) for Linux, macOS and Windows,
