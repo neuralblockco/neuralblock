@@ -612,6 +612,7 @@ dependencies = [
  "nb-store",
  "nb-work",
  "sha2",
+ "ureq",
 ]
 
 [[package]]

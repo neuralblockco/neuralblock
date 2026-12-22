@@ -3,8 +3,11 @@
 //! use floating point (`nb-infer`) and read the tip's model state; nothing here touches a block.
 //!
 //! Options of `nb-node --run` (taken out before the daemon parses the rest):
-//! - `--tokenizer FILE`: the Comma v0.1 `tokenizer.json`; without it, `tokenizer.json` in the `--lanes` directory is
-//!   used when its SHA-256 is `TOKENIZER_SHA256` (fetched with the lane files); with neither, `askmodel` is off;
+//! - `--tokenizer FILE`: the Comma v0.1 `tokenizer.json`; without it, `tokenizer.json` in the lanes directory or the
+//!   data directory is used when its SHA-256 is `TOKENIZER_SHA256`; with none, a testnet or mainnet node downloads it
+//!   in the background on start (`TOKENIZER_URLS`, checked against the hash, kept in the data directory) and
+//!   `askmodel` answers once it is there;
+//! - `--no-tokenizer-download`: never downloads it;
 //! - `--no-ask`: turns `askmodel` off;
 //! - `--eval-suite DIR`: the pinned evaluation suite (`nb_infer::eval`); the level is measured in the background on
 //!   the tip's model when none is cached and then every `EVAL_EVERY` blocks;
@@ -44,8 +47,17 @@ const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// with the lane files). A file of that name in the lanes directory is used only with this hash.
 pub const TOKENIZER_SHA256: &str = "76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a";
 
-/// The file name of the tokenizer in the lanes directory.
+/// The file name of the tokenizer in the lanes and data directories.
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
+
+/// Where a node fetches the tokenizer when it has none: NeuralBlock's dataset repository at a fixed commit (any copy
+/// with `TOKENIZER_SHA256` is as good, so a mirror may be added).
+pub const TOKENIZER_URLS: &[&str] = &[
+    "https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve/9ad8c6d5fa987fffbd2c4e0ad6cae6b8e485ff8e/tokenizer.json",
+];
+
+/// The largest tokenizer file read or downloaded (the pinned one is 4.5 MB).
+const TOKENIZER_MAX_BYTES: u64 = 32 << 20;
 
 /// The model-access options of the daemon.
 #[derive(Clone, Debug, Default)]
@@ -54,6 +66,8 @@ pub struct AccessConfig {
     /// The `--lanes` directory (left in the daemon's arguments too): where `tokenizer.json` is looked for.
     pub lanes: Option<PathBuf>,
     pub no_ask: bool,
+    /// `--no-tokenizer-download`.
+    pub no_tokenizer_download: bool,
     pub eval_suite: Option<PathBuf>,
     /// CUDA device for the replay of listed shares.
     pub gpu: Option<usize>,
@@ -81,6 +95,11 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
             }
             "--eval-suite" => cfg.eval_suite = Some(value()?.into()),
             "--gpu" => cfg.gpu = Some(value()?.parse().map_err(|_| "--gpu takes a device number".to_string())?),
+            "--no-tokenizer-download" => {
+                cfg.no_tokenizer_download = true;
+                i += 1;
+                continue;
+            }
             "--no-ask" => {
                 cfg.no_ask = true;
                 i += 1;
@@ -158,7 +177,8 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
 
 struct Access {
     cfg: AccessConfig,
-    tokenizer: Option<Tokenizer>,
+    /// Set once: at start, or later when it is found or downloaded (`ensure_tokenizer`).
+    tokenizer: OnceLock<Tokenizer>,
     /// Requests running or waiting, and the turn of the one running.
     queued: Mutex<usize>,
     turn: Mutex<()>,
@@ -179,30 +199,99 @@ pub fn tokenizer_text(cfg: &AccessConfig) -> Result<Option<String>, String> {
     if let Some(p) = &cfg.tokenizer {
         return std::fs::read_to_string(p).map(Some).map_err(|e| format!("{}: {e}", p.display()));
     }
-    let Some(p) = cfg.lanes.as_ref().map(|d| d.join(TOKENIZER_FILE)).filter(|p| p.exists()) else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    use sha2::Digest;
-    let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if digest != TOKENIZER_SHA256 {
-        return Err(format!("{}: SHA-256 {digest}, expected {TOKENIZER_SHA256}", p.display()));
+    match cfg.lanes.as_ref().map(|d| d.join(TOKENIZER_FILE)).filter(|p| p.exists()) {
+        Some(p) => pinned_text(&std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", p.display())),
+        None => Ok(None),
     }
-    String::from_utf8(bytes).map(Some).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// The text of tokenizer bytes whose SHA-256 is `TOKENIZER_SHA256`, else an error.
+pub fn pinned_text(bytes: &[u8]) -> Result<String, String> {
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if digest != TOKENIZER_SHA256 {
+        return Err(format!("SHA-256 {digest}, expected {TOKENIZER_SHA256}"));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+}
+
+/// After start: when no tokenizer is loaded yet, `tokenizer.json` in the lanes or data directory (with the pinned
+/// hash), else, when `download`, a background download from `TOKENIZER_URLS` into the data directory (checked against
+/// the hash, written whole, then loaded). Never blocks the node; a failure is logged and leaves askmodel off.
+pub fn ensure_tokenizer(lanes: &std::path::Path, datadir: &std::path::Path, download: bool) {
+    let acc = access();
+    if acc.cfg.no_ask || acc.tokenizer.get().is_some() {
+        return;
+    }
+    for dir in [lanes, datadir] {
+        let p = dir.join(TOKENIZER_FILE);
+        if let Ok(bytes) = std::fs::read(&p) {
+            match pinned_text(&bytes).and_then(|t| Tokenizer::from_json(&t)) {
+                Ok(t) => {
+                    install_tokenizer(t, &p.display().to_string());
+                    return;
+                }
+                Err(e) => eprintln!("nb-node: {} not used: {e}", p.display()),
+            }
+        }
+    }
+    if !download || acc.cfg.no_tokenizer_download {
+        return;
+    }
+    let dest = datadir.join(TOKENIZER_FILE);
+    std::thread::spawn(move || {
+        for (try_no, url) in TOKENIZER_URLS.iter().cycle().take(3 * TOKENIZER_URLS.len()).enumerate() {
+            if try_no > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            match download_tokenizer(url, &dest) {
+                Ok(t) => {
+                    install_tokenizer(t, "the download");
+                    return;
+                }
+                Err(e) => eprintln!("nb-node: tokenizer download failed ({e}); askmodel stays off for now"),
+            }
+        }
+    });
+}
+
+/// Downloads the tokenizer from `url`, checks its hash, writes it to `dest` (a temporary file renamed into place) and
+/// parses it.
+fn download_tokenizer(url: &str, dest: &std::path::Path) -> Result<Tokenizer, String> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(120)).build();
+    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(TOKENIZER_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > TOKENIZER_MAX_BYTES {
+        return Err("the file is too large".into());
+    }
+    let text = pinned_text(&bytes)?;
+    let tok = Tokenizer::from_json(&text)?;
+    let tmp = dest.with_extension("json.part");
+    std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, dest)).map_err(|e| e.to_string())?;
+    Ok(tok)
+}
+
+/// Makes `t` the tokenizer (once).
+fn install_tokenizer(t: Tokenizer, from: &str) {
+    if access().tokenizer.set(t).is_ok() {
+        eprintln!("nb-node: tokenizer loaded from {from}: askmodel is on");
+    }
 }
 
 pub fn configure(cfg: AccessConfig) {
-    let tokenizer = match tokenizer_text(&cfg).and_then(|t| t.map(|t| Tokenizer::from_json(&t)).transpose()) {
+    let tokenizer = OnceLock::new();
+    match tokenizer_text(&cfg).and_then(|t| t.map(|t| Tokenizer::from_json(&t)).transpose()) {
         Ok(Some(t)) => {
             eprintln!("nb-node: tokenizer loaded: askmodel is on");
-            Some(t)
+            let _ = tokenizer.set(t);
         }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("nb-node: cannot load the tokenizer ({e}): askmodel is off");
-            None
-        }
-    };
+        Ok(None) => {}
+        Err(e) => eprintln!("nb-node: cannot load the tokenizer ({e}): askmodel is off"),
+    }
     let _ = ACCESS.set(Access {
         cfg,
         tokenizer,
@@ -216,7 +305,7 @@ pub fn configure(cfg: AccessConfig) {
 fn access() -> &'static Access {
     ACCESS.get_or_init(|| Access {
         cfg: AccessConfig::default(),
-        tokenizer: None,
+        tokenizer: OnceLock::new(),
         queued: Mutex::new(0),
         turn: Mutex::new(()),
         eval: Mutex::new(None),
@@ -264,7 +353,7 @@ fn level_text() -> (String, String) {
 /// Starts a measurement of the level in the background when one is due.
 fn evaluate_if_due(node: &Node) {
     let acc = access();
-    let (Some(suite), Some(_)) = (acc.cfg.eval_suite.clone(), acc.tokenizer.as_ref()) else { return };
+    let (Some(suite), Some(_)) = (acc.cfg.eval_suite.clone(), acc.tokenizer.get()) else { return };
     let height = node.height();
     let due = match acc.eval.lock().expect("eval lock").as_ref() {
         None => true,
@@ -277,7 +366,7 @@ fn evaluate_if_due(node: &Node) {
     std::thread::spawn(move || {
         let acc = access();
         let result = Model::new(st.model.clone(), 0)
-            .and_then(|m| nb_infer::eval::evaluate(&m, acc.tokenizer.as_ref().expect("tokenizer"), &suite));
+            .and_then(|m| nb_infer::eval::evaluate(&m, acc.tokenizer.get().expect("tokenizer"), &suite));
         *acc.eval.lock().expect("eval lock") = Some((height, st.model_root, result));
         acc.eval_running.store(false, Ordering::SeqCst);
     });
@@ -289,7 +378,9 @@ pub(crate) fn askmodel(node: &Node, params: &[Value]) -> Result<Value, RpcError>
     if acc.cfg.no_ask {
         return Err(RpcError::new(-32601, "askmodel is turned off on this node (--no-ask)"));
     }
-    let tok = acc.tokenizer.as_ref().ok_or_else(|| RpcError::new(-32603, "no tokenizer loaded (--tokenizer)"))?;
+    let tok = acc.tokenizer.get().ok_or_else(|| {
+        RpcError::new(-32603, "no tokenizer yet: it is being downloaded, or start the node with --tokenizer FILE")
+    })?;
     let (obj, positional) = match params.first() {
         Some(Value::Object(m)) => (Some(m), None),
         Some(Value::String(q)) => (None, Some(q.as_str())),
@@ -493,6 +584,30 @@ mod tokenizer_tests {
         assert!(e.contains("expected") && e.contains(TOKENIZER_SHA256), "{e}");
         let given = AccessConfig { tokenizer: Some(d.join(TOKENIZER_FILE)), ..Default::default() };
         assert_eq!(tokenizer_text(&given), Ok(Some("{\"model\":{}}".to_string())), "--tokenizer is read as given");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    // Gaming: a download source (a mirror, or a redirect) serving another file than the pinned tokenizer: refused
+    // before anything is written, so a node never loads a tokenizer that turns the model's tokens into other text.
+    #[test]
+    fn a_downloaded_file_that_is_not_the_pinned_tokenizer_is_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tokenizer.json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = c.read(&mut req);
+                let body = b"{\"model\":{\"vocab\":{}}}";
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(body);
+            }
+        });
+        let d = dir("dl");
+        let dest = d.join(TOKENIZER_FILE);
+        let e = download_tokenizer(&url, &dest).err().expect("another file is refused");
+        assert!(e.contains("expected"), "{e}");
+        assert!(!dest.exists() && !dest.with_extension("json.part").exists(), "nothing written");
         let _ = std::fs::remove_dir_all(d);
     }
 }

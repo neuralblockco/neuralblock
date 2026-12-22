@@ -375,6 +375,12 @@ pub fn run(args: &[String]) -> i32 {
         None => log.note(&format!("replayed {} blocks in {secs:.0} s", start.replayed)),
     }
     log.startup(&configured, &hex(&genesis_id), height, &options.datadir, options.work_port);
+    // askmodel: the tokenizer from the lanes or data directory, else downloaded in the background (not on regtest).
+    crate::rpc_model::ensure_tokenizer(
+        std::path::Path::new(&lanes),
+        std::path::Path::new(&options.datadir),
+        options.network != Network::Regtest,
+    );
     match options.miner_lock {
         Some(lock) => log
             .note(&format!("miner coins go to {}", nb_chain::address::encode_address(configured.address_prefix, lock))),
