@@ -227,6 +227,7 @@ fn a_syncing_node_gives_work_only_once_it_reached_its_peers() {
     accept_all(&a, &Builder::of(&a).blocks(30, 600));
     let (b, t) = (open(&dir_b), tip_time(&a));
     b.set_catchup_gate(true);
+    b.set_sync_settle(SETTLE);
     let p2p_b = b.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
     let watcher = wire::connect(&b, p2p_b.addr, 1, 30);
     assert!(wait_for(|| b.behind(t + 60).is_some(), 10), "B is held before it downloads anything");
@@ -234,7 +235,7 @@ fn a_syncing_node_gives_work_only_once_it_reached_its_peers() {
     b.connect_peer(p2p_a.addr).expect("B dials A");
     assert!(wait_for(|| b.height() == 30, 90), "B synced A's chain");
     assert_eq!(b.tip_id(), a.tip_id());
-    assert_eq!(b.behind(t + 60), None, "caught up: work again");
+    assert!(wait_for(|| b.behind(t + 60).is_none(), 10), "caught up: work again");
     assert!(b.make_job(demo::MINER_LOCK, 0, t + 60).is_ok());
     drop((watcher, p2p_a, p2p_b));
     drop(a);
