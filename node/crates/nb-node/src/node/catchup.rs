@@ -7,9 +7,12 @@
 //! at every new tip), as Bitcoin Core's `IsInitialBlockDownload`:
 //! - its tip is recent: not older than the maximum tip age (Bitcoin Core's and btcd's 24 hours, `-maxtipage`);
 //! - it has passed the release's last checkpoint (btcd: not current below the latest checkpoint);
-//! - it has a peer that completed the handshake, so it knows a height to sync to: before its peers answer, a node that
-//!   restarted behind would otherwise see no peer ahead and leave at once (btcd: no sync peer, so probably current);
-//! - it has reached the sync height: at most one block (in flight) below the height a majority of its peers show.
+//! - it has a peer that completed the handshake, so it knows a height to sync to, and `SYNC_SETTLE_SECS` have passed
+//!   since the first one did, so its other peers have answered too: before they answer, a node that restarted behind
+//!   would otherwise see no peer ahead, or only a lagging one, and leave at once (btcd: no sync peer, so probably
+//!   current);
+//! - it has reached the sync height: at most one block (in flight) below the height a majority of its peers at or above
+//!   its own height show (peers below it are syncing themselves and say nothing about whether it is behind).
 //!   Its own height counts only blocks it checked in full, every listed share replayed. btcd is not current below its
 //!   sync peer's height; Bitcoin Core 0.10-0.13 stayed in its initial download while more than 144 blocks below
 //!   its best header. The margin is one block because checking a block takes seconds to minutes here, and on a young
@@ -32,10 +35,19 @@ use super::Node;
 /// Seconds: a tip older than this means the node is still in its initial sync (Bitcoin Core's `DEFAULT_MAX_TIP_AGE`).
 pub const MAX_TIP_AGE: u64 = 24 * 3600;
 
+/// Seconds after the first peer's handshake before the node may leave its initial sync: its other peers (the seeds and
+/// nodes it dialled at start) answer meanwhile.
+pub const SYNC_SETTLE_SECS: u64 = 30;
+
 impl Node {
     /// Turns the gate on or off (`--mine-while-behind` turns it off).
     pub fn set_catchup_gate(&self, on: bool) {
         self.catchup_gate.store(on, Ordering::Relaxed);
+    }
+
+    /// How long the node waits for its other peers after the first handshake (`SYNC_SETTLE_SECS` by default; tests).
+    pub fn set_sync_settle(&self, wait: std::time::Duration) {
+        self.sync_settle_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// The maximum tip age in seconds (`--max-tip-age`, Bitcoin Core's `-maxtipage`; `MAX_TIP_AGE` by default).
@@ -64,9 +76,15 @@ impl Node {
         if self.peers.handshaken() == 0 {
             return Some(format!("height {height}, waiting for a peer to show its height"));
         }
-        let target = self.peers.confirmed_peer_height();
+        let first =
+            *self.first_peer_at.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
+        let target = self.peers.sync_height(height);
         if target > height.saturating_add(1) {
             return Some(format!("height {height}, while most peers show {target}"));
+        }
+        let settle = std::time::Duration::from_millis(self.sync_settle_ms.load(Ordering::Relaxed));
+        if first.elapsed() < settle {
+            return Some(format!("height {height}, waiting {} s for the other peers to answer", settle.as_secs()));
         }
         self.caught_up.store(true, Ordering::Relaxed);
         eprintln!("nb-node: leaving the initial sync at height {height} (latched)");

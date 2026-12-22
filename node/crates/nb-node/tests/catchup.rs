@@ -24,6 +24,9 @@ use nb_node::p2p::P2PHandle;
 use nb_node::style::{ColorMode, Live, Log};
 use nb_work::frames::{FrameOut, MSG_JOB, MSG_STOP, parse_frame};
 
+/// The wait for the other peers after the first handshake in these tests (30 s in the daemon).
+const SETTLE: Duration = Duration::from_secs(1);
+
 fn tip_time(node: &Node) -> u64 {
     node.header_at(node.height()).expect("tip header").time
 }
@@ -58,6 +61,7 @@ fn gated(tag: &str) -> (Node, std::path::PathBuf) {
     let dir = temp_dir(tag);
     let node = open(&dir);
     node.set_catchup_gate(true);
+    node.set_sync_settle(SETTLE);
     (node, dir)
 }
 
@@ -67,6 +71,8 @@ fn level_peer(node: &Node) -> (P2PHandle, TcpStream) {
     let peer = wire::connect(node, p2p.addr, 1, node.height());
     assert!(wait_for(|| node.peer_count() == 1, 10), "the peer completed the handshake");
     std::thread::sleep(Duration::from_millis(200));
+    let _ = node.behind(0); // starts the wait for the other peers, then lets it pass
+    std::thread::sleep(SETTLE + Duration::from_millis(200));
     (p2p, peer)
 }
 
@@ -174,6 +180,7 @@ fn the_sync_height_is_the_one_a_majority_of_peers_show() {
 #[test]
 fn a_majority_of_peers_ahead_holds_and_one_block_ahead_does_not() {
     let (node, dir) = gated("catchup-majority-ahead");
+    node.set_sync_settle(Duration::from_secs(5)); // all three peers answer within it
     let t = tip_time(&node);
     let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
     // Two of three peers two blocks ahead: held.
@@ -272,6 +279,7 @@ fn a_mainnet_node_without_a_peer_gives_no_work() {
     network.name = "mainnet";
     let node = open_with(&dir, network, false);
     node.set_catchup_gate(true);
+    node.set_sync_settle(SETTLE);
     let t = tip_time(&node);
     let why = node.behind(t + 60).expect("not connected");
     assert!(why.contains("not connected"), "{why}");
@@ -322,6 +330,52 @@ fn a_node_with_a_recent_tip_waits_for_a_peer_before_it_leaves_the_sync() {
     let ahead = wire::connect(&node, p2p.addr, 1, 40);
     assert!(wait_for(|| node.behind(t + 60).is_some_and(|w| w.contains("most peers show 40")), 10));
     drop((ahead, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_lagging_first_peer_cannot_end_the_sync_before_the_others_answer() {
+    // Critical: the first peer to answer is level with the node (itself lagging, or new); the peers that are ahead
+    // answer a moment later. The node waits for them before it may leave, so it never latches on the first answer.
+    let (node, dir) = gated("catchup-settle");
+    node.set_sync_settle(Duration::from_secs(3));
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let lagging = wire::connect(&node, p2p.addr, 1, 0);
+    assert!(wait_for(|| node.peer_count() == 1, 10));
+    std::thread::sleep(Duration::from_millis(200));
+    let why = node.behind(t + 60).expect("still waiting for the other peers");
+    assert!(why.contains("waiting") && why.contains("other peers"), "{why}");
+    let a = wire::connect(&node, p2p.addr, 1, 40);
+    let b = wire::connect(&node, p2p.addr, 1, 40);
+    assert!(wait_for(|| node.peer_count() == 3, 10));
+    std::thread::sleep(Duration::from_secs(4)); // past the wait
+    let why = node.behind(t + 60).expect("most peers are 40 blocks ahead");
+    assert!(why.contains("most peers show 40"), "{why}");
+    drop((lagging, a, b, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn peers_below_the_node_do_not_lower_its_sync_height() {
+    // Peers that are syncing themselves (below the node) say nothing about whether it is behind: one peer ahead with
+    // three lagging ones still holds the node; with every peer below it, it has nothing to wait for.
+    let (node, dir) = gated("catchup-below");
+    accept_all(&node, &Builder::of(&node).blocks(5, 600));
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let low: Vec<TcpStream> = (0..3).map(|_| wire::connect(&node, p2p.addr, 1, 1)).collect();
+    let ahead = wire::connect(&node, p2p.addr, 1, 40);
+    assert!(wait_for(|| node.peer_count() == 4, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    let why = node.behind(t + 60).expect("the one peer at or above the node shows 40");
+    assert!(why.contains("most peers show 40"), "{why}");
+    drop(ahead);
+    assert!(wait_for(|| node.peer_count() == 3, 10));
+    assert!(wait_for(|| node.behind(t + 60).is_none(), 10), "every peer below the node: synced");
+    drop((low, p2p));
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }

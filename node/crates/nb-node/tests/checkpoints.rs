@@ -179,6 +179,7 @@ fn below_the_last_checkpoint_a_node_gives_no_work_even_with_a_recent_tip() {
     let dir = temp_dir("ckpt-gate");
     let node = open_with(&dir, network_with(&main, &[10]), false);
     node.set_catchup_gate(true);
+    node.set_sync_settle(std::time::Duration::from_secs(1));
     accept_all(&node, &main[..9]);
     let t = tip_time(&node);
     let why = node.behind(t + 60).expect("below the last checkpoint: held");

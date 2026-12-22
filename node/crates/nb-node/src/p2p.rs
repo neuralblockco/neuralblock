@@ -244,20 +244,21 @@ impl PeerSet {
         self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake).count()
     }
 
-    /// The height a majority of the peers that completed the handshake have shown (0 with none): the highest height
-    /// that more than half of them reach. One peer showing more than the rest (a claim, or a branch of its own) does
-    /// not move it; with a single peer it is that peer's height.
-    pub fn confirmed_peer_height(&self) -> u32 {
+    /// The height to sync to for a node at height `own`: the highest height that more than half of the handshaken
+    /// peers at or above `own` reach (`own` when there are none). Peers below `own` are syncing themselves and say
+    /// nothing about whether the node is behind; one peer showing more than the rest (a claim, or a branch of its own)
+    /// does not move it; with a single such peer it is that peer's height.
+    pub fn sync_height(&self, own: u32) -> u32 {
         let mut heights: Vec<u32> = self
             .peers
             .lock()
             .expect("peer lock")
             .values()
-            .filter(|e| e.info.handshake)
+            .filter(|e| e.info.handshake && e.info.height >= own)
             .map(|e| e.info.height)
             .collect();
         heights.sort_unstable_by(|a, b| b.cmp(a));
-        heights.get(heights.len() / 2).copied().unwrap_or(0)
+        heights.get(heights.len() / 2).copied().unwrap_or(own)
     }
 
     /// Whether session `id` said it is a full node.
