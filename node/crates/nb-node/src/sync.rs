@@ -72,6 +72,19 @@ pub struct SnapCache {
     pub made: Instant,
     /// The offer this one replaced, still served to the downloads that started on it.
     pub prev: Option<Arc<SnapCache>>,
+    /// When it last served a piece (Unix seconds, 0: never): an offer still being downloaded is kept after it is
+    /// replaced (`retired`), so a download is not cut off when blocks come faster than it completes.
+    pub served: std::sync::atomic::AtomicU64,
+}
+
+/// Offers replaced while ledger nodes were downloading them: kept and served until no piece of them was asked for
+/// `PIECE_STALL_SECS`. With blocks every 10-20 s an offer was replaced twice (every `SNAP_REFRESH` blocks, the one
+/// before kept) before a 242-piece download finished, and every download stalled.
+pub(crate) type Retired = Mutex<Vec<Arc<SnapCache>>>;
+
+fn recently_served(c: &SnapCache) -> bool {
+    let at = c.served.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && crate::node::now().saturating_sub(at) <= PIECE_STALL_SECS
 }
 
 /// A ledger node's sync point and the pieces it holds.
@@ -335,7 +348,12 @@ impl Node {
                 let bytes = nb_chain::ledger::encode_weights(&st.model.weights_only());
                 let pieces: Vec<Vec<u8>> = bytes.chunks(SNAP_PIECE).map(<[u8]>::to_vec).collect();
                 let hashes = pieces.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
-                // Only the one before is kept (its own `prev` dropped), so at most two offers are held.
+                // The offer before the previous one leaves `prev` now: kept while a download still uses it.
+                if let Some(gone) = c.as_ref().and_then(|cur| cur.prev.clone()).filter(|g| recently_served(g)) {
+                    self.wsnap_retired.lock().expect("retired offers").push(gone);
+                }
+                self.wsnap_retired.lock().expect("retired offers").retain(|r| recently_served(r));
+                // Only the one before is kept as `prev` (its own `prev` dropped).
                 let prev = c.take().map(|old| match Arc::try_unwrap(old) {
                     // Moved when nothing else holds it (no copy of its pieces).
                     Ok(mut o) => {
@@ -349,10 +367,21 @@ impl Node {
                         hashes: old.hashes.clone(),
                         made: old.made,
                         prev: None,
+                        served: std::sync::atomic::AtomicU64::new(
+                            old.served.load(std::sync::atomic::Ordering::Relaxed),
+                        ),
                     }),
                 });
-                *c =
-                    Some(Arc::new(SnapCache { height, id: self.tip_id(), pieces, hashes, made: Instant::now(), prev }));
+
+                *c = Some(Arc::new(SnapCache {
+                    height,
+                    id: self.tip_id(),
+                    pieces,
+                    hashes,
+                    made: Instant::now(),
+                    prev,
+                    served: std::sync::atomic::AtomicU64::new(0),
+                }));
             }
             c.clone().expect("set above")
         };
@@ -601,10 +630,14 @@ impl Node {
             current
         } else if let Some(prev) = current.prev.clone().filter(|c| matches(c)) {
             prev
+        } else if let Some(r) = self.wsnap_retired.lock().expect("retired offers").iter().find(|c| matches(c)).cloned()
+        {
+            r
         } else {
             trace(&format!("cannot serve a piece of sync point {height}: offers {} now", current.height));
             return None;
         };
+        cache.served.store(crate::node::now(), std::sync::atomic::Ordering::Relaxed);
         let mut out = p.to_vec();
         out.extend_from_slice(cache.pieces.get(piece)?);
         encode_message(self.network.magic, CMD_WSNAPPC, &out).ok()

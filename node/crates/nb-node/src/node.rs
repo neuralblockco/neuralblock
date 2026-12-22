@@ -184,6 +184,8 @@ pub struct Node {
     pub(crate) ledger: Option<Arc<crate::ledger::LedgerNet>>,
     /// A full node's offered sync point, kept while ledger nodes download it (the node rules).
     pub(crate) wsnap: Arc<Mutex<Option<Arc<crate::sync::SnapCache>>>>,
+    /// Replaced offers still being downloaded (`crate::sync::Retired`).
+    pub(crate) wsnap_retired: Arc<crate::sync::Retired>,
     /// The work service's frames of the current tip: whole model, coded update and packed bound sum (`FramesCache`).
     pub(crate) frames_cache: Arc<crate::miners::FramesCache>,
     /// A full node's bound sums of its recent blocks, for ledger nodes behind its tip (`crate::bindstore`).
@@ -487,6 +489,7 @@ impl Node {
             deltas,
             ledger,
             wsnap: Arc::default(),
+            wsnap_retired: Arc::default(),
             frames_cache: Arc::default(),
             binds: Arc::new(crate::bindstore::BindStore::open(&config.data_dir.join("bind"))),
             fraud: Arc::default(),

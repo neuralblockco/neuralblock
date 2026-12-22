@@ -275,6 +275,53 @@ fn the_schedule_cap_is_the_time_schedule_plus_forty_half_lives() {
     let _ = std::fs::remove_dir_all(dl);
 }
 
+// Blocks faster than a download (as on the testnet: every 10-20 s): a full node replaces its offer every few blocks and
+// kept only the one before, so a download in progress lost its offer and stalled. An offer still being downloaded is
+// now served after two replacements; one nobody downloads is still let go.
+#[test]
+fn an_offer_being_downloaded_is_served_after_the_tip_moves_twice() {
+    let da = temp_dir("es-retired-a");
+    let mut builder = Builder::new();
+    let a = open_with(&da, test_network(), false);
+    for blk in builder.blocks(6, 600) {
+        a.accept_block(blk).unwrap();
+    }
+    let info = payload(&a.serve_getwsnap().unwrap());
+    let (height, id) = (u32::from_le_bytes(info[..4].try_into().unwrap()), info[4..36].to_vec());
+    let n = u32::from_le_bytes(info[36..40].try_into().unwrap()) as usize;
+    let ask = |piece: u32| {
+        let mut p = height.to_le_bytes().to_vec();
+        p.extend_from_slice(&id);
+        p.extend_from_slice(&piece.to_le_bytes());
+        a.serve_getwsnappc(&p)
+    };
+    assert!(ask(0).is_some(), "the current offer serves its pieces");
+    // Two replacements (every SNAP_REFRESH = 3 blocks): the offer leaves `prev`.
+    for _ in 0..2 {
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+        let now = payload(&a.serve_getwsnap().unwrap());
+        assert_ne!(u32::from_le_bytes(now[..4].try_into().unwrap()), height, "a newer offer");
+    }
+    assert!(ask((n.saturating_sub(1)) as u32).is_some(), "still served while its download goes on");
+    // An offer never downloaded is let go after two replacements, as before.
+    let idle = payload(&a.serve_getwsnap().unwrap());
+    let idle_h = u32::from_le_bytes(idle[..4].try_into().unwrap());
+    for _ in 0..2 {
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+        let _ = a.serve_getwsnap().unwrap();
+    }
+    let mut p = idle_h.to_le_bytes().to_vec();
+    p.extend_from_slice(&idle[4..36]);
+    p.extend_from_slice(&0u32.to_le_bytes());
+    assert!(a.serve_getwsnappc(&p).is_none(), "an offer nobody downloads is not kept");
+    drop(a);
+    let _ = std::fs::remove_dir_all(da);
+}
+
 // Restart in the middle of a sync: a ledger node that connected 14 blocks below its sync point (a checkpoint at 12)
 // and stops before reaching it must open again on its stored chain.
 #[test]
