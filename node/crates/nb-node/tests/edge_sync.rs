@@ -461,7 +461,7 @@ fn malformed_and_unusable_offers() {
 
 // Pieces (`getwsnappc`) off the offer get nothing: before any offer, past the last piece, another height or block id,
 // a payload of 39 or 41 bytes. The offer stays while the tip moves less than three blocks, then follows the tip; the
-// offer before stays servable, older ones do not.
+// offer before stays servable, and older ones while a download still uses them.
 #[test]
 fn pieces_off_the_offer_are_not_served() {
     let da = temp_dir("es-pieces");
@@ -501,7 +501,9 @@ fn pieces_off_the_offer_are_not_served() {
     let newer = payload(&a.serve_getwsnap().unwrap());
     assert_eq!(u32::from_le_bytes(newer[..4].try_into().unwrap()), 10);
     assert!(a.serve_getwsnappc(&req(h7, &id7, 0)).is_some(), "the offer before (7) is served");
-    assert!(a.serve_getwsnappc(&req(h, &id, 0)).is_none(), "the one before that (4) is gone");
+    // The one before that (4) served a piece a moment ago: a download still uses it, so it is kept (an offer nobody
+    // downloads is let go: an_offer_being_downloaded_is_served_after_the_tip_moves_twice).
+    assert!(a.serve_getwsnappc(&req(h, &id, 0)).is_some(), "the one before that (4) is kept while downloaded");
     drop(a);
     let _ = std::fs::remove_dir_all(&da);
 }
