@@ -13,6 +13,7 @@
 //!   its best header. The margin is one block because checking a block takes seconds to minutes here, and on a young
 //!   chain every block is recent. Peer heights are claims (headers are not work-checked at relay), so a majority of
 //!   peers is needed: one peer showing more than the rest can neither hold a node nor lead it.
+//!
 //! Once left, peer heights no longer count: a node that has caught up keeps giving work whatever its peers show, and
 //! only the reorg rules decide between branches. A node that cannot reach the sync height (its peers show a branch it
 //! does not follow) stays in it and says why in `getinfo`; `--mine-while-behind` releases it. On mainnet a node with no
