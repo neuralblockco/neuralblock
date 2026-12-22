@@ -283,11 +283,22 @@ fn checkpoint_files_dedup_compress_and_still_read_the_old_format() {
     let mut longer = new.clone();
     longer.push(0);
     assert!(read_checkpoint(&mut &longer[..], &main.params, &main.chain_id).is_err(), "a byte after the digest");
+    // A flipped bit in the compressed body is refused, or falls on bits the decoder ignores (block padding) and reads
+    // back the very same bytes: never a different state (the digest covers the uncompressed bytes).
+    let mut refused = 0;
     for at in (80..new.len()).step_by(new.len() / 17 + 1) {
         let mut bad = new.clone();
         bad[at] ^= 0x10;
-        assert!(read_checkpoint(&mut &bad[..], &main.params, &main.chain_id).is_err(), "flipped byte at {at}");
+        match read_checkpoint(&mut &bad[..], &main.params, &main.chain_id) {
+            Err(_) => refused += 1,
+            Ok((_, _, s2, p2)) => {
+                assert_eq!((s2.model_root, s2.next_root, s2.bind_next), (st.model_root, st.next_root, st.bind_next));
+                assert_eq!((p2.model_root, p2.next_root, p2.bind_next), (sp.model_root, sp.next_root, sp.bind_next));
+                assert_eq!(s2.bsum_next.entries(), st.bsum_next.entries(), "flipped byte at {at} read as other data");
+            }
+        }
     }
+    assert!(refused > 0, "damage is detected");
 }
 
 #[test]
