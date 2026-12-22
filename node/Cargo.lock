@@ -532,6 +532,7 @@ dependencies = [
  "nb-difficulty",
  "nb-pow",
  "nb-tx",
+ "zstd",
 ]
 
 [[package]]

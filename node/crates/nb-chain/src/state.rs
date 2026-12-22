@@ -175,6 +175,8 @@ impl std::error::Error for HeaderError {}
 
 mod coins;
 mod snapshot;
+#[cfg(test)]
+pub(crate) use snapshot::write_checkpoint_as;
 pub use snapshot::{Snapshot, read_checkpoint, write_checkpoint};
 
 /// What a disconnect needs to undo one connected block. The block itself is kept in `ChainState::blocks`.

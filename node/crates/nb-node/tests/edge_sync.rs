@@ -329,6 +329,48 @@ fn an_offer_being_downloaded_is_served_after_the_tip_moves_twice() {
     let _ = std::fs::remove_dir_all(da);
 }
 
+// Gaming: a peer asks for one piece of every offer it has seen, each within the stall time, so every replaced offer
+// counts as "being downloaded". Each one is a full copy of the weights; kept without a bound they would grow until the
+// node runs out of memory. Only the RETIRED_MAX newest retired offers are kept: the oldest touched offer goes.
+#[test]
+fn a_peer_touching_every_old_offer_cannot_keep_them_all() {
+    let da = temp_dir("es-retired-flood");
+    let mut builder = Builder::new();
+    let a = open_with(&da, test_network(), false);
+    for blk in builder.blocks(6, 600) {
+        a.accept_block(blk).unwrap();
+    }
+    let ask = |height: u32, id: &[u8], piece: u32| {
+        let mut p = height.to_le_bytes().to_vec();
+        p.extend_from_slice(id);
+        p.extend_from_slice(&piece.to_le_bytes());
+        a.serve_getwsnappc(&p)
+    };
+    let mut seen: Vec<(u32, Vec<u8>)> = Vec::new();
+    let rounds = nb_node::sync::RETIRED_MAX + 4;
+    for _ in 0..rounds {
+        let info = payload(&a.serve_getwsnap().unwrap());
+        seen.push((u32::from_le_bytes(info[..4].try_into().unwrap()), info[4..36].to_vec()));
+        // The attacker touches every offer it has seen, each round.
+        for (h, id) in &seen {
+            let _ = ask(*h, id, 0);
+        }
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+    }
+    let _ = a.serve_getwsnap().unwrap();
+    let served = seen.iter().filter(|(h, id)| ask(*h, id, 0).is_some()).count();
+    // The current offer, its `prev`, and at most RETIRED_MAX retired ones.
+    assert!(served <= nb_node::sync::RETIRED_MAX + 2, "{served} offers still held of {}", seen.len());
+    let (newest_h, newest_id) = seen.last().unwrap();
+    assert!(ask(*newest_h, newest_id, 0).is_some(), "the newest touched offer is still served");
+    let (oldest_h, oldest_id) = &seen[0];
+    assert!(ask(*oldest_h, oldest_id, 0).is_none(), "the oldest one is let go despite the requests");
+    drop(a);
+    let _ = std::fs::remove_dir_all(da);
+}
+
 // Restart in the middle of a sync: a ledger node that connected 14 blocks below its sync point (a checkpoint at 12)
 // and stops before reaching it must open again on its stored chain.
 #[test]

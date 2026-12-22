@@ -202,10 +202,16 @@ fn a_malformed_submission_is_answered_and_the_next_answer_still_matches() {
     miner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut buf = Vec::new();
     let first = read_job(&mut miner, &mut buf);
-    // A submit frame with a 3-byte payload: not a submission.
-    miner.write_all(&nb_work::frames::frame(nb_work::frames::MSG_SUBMIT, &[1, 2, 3])).expect("bad submit");
-    let bad = read_result(&mut miner, &mut buf);
-    assert_eq!((bad.accepted, bad.code), (false, 1), "the malformed submission is answered");
+    // A flood of submit frames that are not submissions (every length from 0 to 24 bytes: a submission is at least 25): each is
+    // answered, in order, and the session stays open.
+    for len in 0..25usize {
+        let junk: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+        miner.write_all(&nb_work::frames::frame(nb_work::frames::MSG_SUBMIT, &junk)).expect("bad submit");
+    }
+    for len in 0..25 {
+        let bad = read_result(&mut miner, &mut buf);
+        assert_eq!((bad.accepted, bad.code), (false, 1), "malformed submission of {len} bytes answered");
+    }
     // The next, valid submission gets its own answer (after the new job, as always).
     let submit = Submit {
         id: first.id,

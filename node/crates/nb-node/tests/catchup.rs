@@ -382,6 +382,42 @@ fn peers_below_the_node_do_not_lower_its_sync_height() {
 }
 
 #[test]
+fn peers_announcing_impossible_heights_cannot_hold_the_node() {
+    // Gaming: three distinct peers announce a height the chain cannot have reached yet (far past the schedule bound);
+    // counted, they would be the majority and hold a new node in its initial sync, with no mining work, for as long
+    // as they stay connected. Heights past the bound are not counted, so the one honest peer level with the node
+    // decides. A plausible height from the same peers still holds it (the safe side while really behind).
+    let (node, dir) = gated("catchup-impossible");
+    accept_all(&node, &Builder::of(&node).blocks(5, 600));
+    let t = tip_time(&node);
+    let cap = node.schedule_cap();
+    assert!(cap < 4_000_000_000, "the bound is far below the claim");
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let liars: Vec<TcpStream> = (0..3).map(|_| wire::connect(&node, p2p.addr, 1, 4_000_000_000)).collect();
+    let honest = wire::connect(&node, p2p.addr, 1, 5);
+    assert!(wait_for(|| node.peer_count() == 4, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    assert_eq!(node.behind(t + 60), None, "impossible heights are not counted: released");
+    drop((liars, honest, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+
+    let (node, dir) = gated("catchup-plausible");
+    accept_all(&node, &Builder::of(&node).blocks(5, 600));
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let ahead: Vec<TcpStream> = (0..3).map(|_| wire::connect(&node, p2p.addr, 1, 30)).collect();
+    let level = wire::connect(&node, p2p.addr, 1, 5);
+    assert!(wait_for(|| node.peer_count() == 4, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    let why = node.behind(t + 60).expect("three of four distinct peers 25 blocks ahead: held");
+    assert!(why.contains("most peers show 30"), "{why}");
+    drop((ahead, level, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn one_node_connected_twice_counts_once() {
     // The case seen on the testnet: at 157, one full peer at 163 and the same ledger node twice at 158 (an inbound and
     // an outbound session). Counted per session, 158 had the majority and the node left its initial sync six blocks

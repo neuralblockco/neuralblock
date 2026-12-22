@@ -80,7 +80,10 @@ impl Node {
         }
         let first =
             *self.first_peer_at.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
-        let target = self.peers.sync_height(height);
+        // Heights past the schedule bound (blocks the chain cannot have yet) are not counted: peers announcing them
+        // would otherwise hold a new node in its initial sync for as long as they stay connected.
+        let cap = u32::try_from(self.schedule_cap()).unwrap_or(u32::MAX);
+        let target = self.peers.sync_height(height, cap);
         if target > height.saturating_add(1) {
             return Some(format!("height {height}, while most peers show {target}"));
         }

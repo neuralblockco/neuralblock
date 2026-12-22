@@ -13,6 +13,8 @@ nb-difficulty = { path = "../nb-difficulty" }
 nb-pow = { path = "../nb-pow" }
 nb-tx = { path = "../nb-tx" }
 blake3 = "1"
+# State and checkpoint files (local storage only)
+zstd = { version = "0.13", default-features = false }
 # ML-DSA-65 (FIPS 204), pure Rust: the post-quantum lock type 3
 fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
 

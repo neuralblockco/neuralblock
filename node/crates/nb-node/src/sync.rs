@@ -82,6 +82,10 @@ pub struct SnapCache {
 /// before kept) before a 242-piece download finished, and every download stalled.
 pub(crate) type Retired = Mutex<Vec<Arc<SnapCache>>>;
 
+/// The most retired offers kept, newest first kept: each holds a full copy of the encoded weights, and a peer that asks
+/// for one piece of every old offer within `PIECE_STALL_SECS` would otherwise keep all of them in memory.
+pub const RETIRED_MAX: usize = 2;
+
 fn recently_served(c: &SnapCache) -> bool {
     let at = c.served.load(std::sync::atomic::Ordering::Relaxed);
     at != 0 && crate::node::now().saturating_sub(at) <= PIECE_STALL_SECS
@@ -352,7 +356,12 @@ impl Node {
                 if let Some(gone) = c.as_ref().and_then(|cur| cur.prev.clone()).filter(|g| recently_served(g)) {
                     self.wsnap_retired.lock().expect("retired offers").push(gone);
                 }
-                self.wsnap_retired.lock().expect("retired offers").retain(|r| recently_served(r));
+                {
+                    let mut retired = self.wsnap_retired.lock().expect("retired offers");
+                    retired.retain(|r| recently_served(r));
+                    let over = retired.len().saturating_sub(RETIRED_MAX);
+                    retired.drain(..over);
+                }
                 // Only the one before is kept as `prev` (its own `prev` dropped).
                 let prev = c.take().map(|old| match Arc::try_unwrap(old) {
                     // Moved when nothing else holds it (no copy of its pieces).

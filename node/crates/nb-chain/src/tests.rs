@@ -250,6 +250,46 @@ fn checkpoint_files_round_trip_and_refuse_damage() {
     assert!(read_checkpoint(&mut &bytes[..bytes.len() - 1], &main.params, &main.chain_id).is_err(), "truncated");
 }
 
+// The current checkpoint format (NBCKPT02): the child's model and bound sum are references to its parent's next ones,
+// so the file is at least a quarter smaller than the previous format before compression, and they are shared again
+// when read; a file of the previous format still reads to the same states; bytes after the digest, a damaged
+// compressed body and a reference to a model that is not there are refused.
+#[test]
+fn checkpoint_files_dedup_compress_and_still_read_the_old_format() {
+    use crate::state::{read_checkpoint, write_checkpoint, write_checkpoint_as};
+    let mut main = state(false);
+    grow_chain(&mut main, 13, 2);
+    let h = main.height();
+    let (st, sp) = (main.tip_state(), main.state_at(h - 1).unwrap());
+    assert!(Arc::ptr_eq(&st.model, &sp.next) && Arc::ptr_eq(&st.bsum, &sp.bsum_next), "shared in memory");
+    let (mut new, mut old) = (Vec::new(), Vec::new());
+    write_checkpoint(&mut new, &main.chain_id, h, &main.tip_id(), &st, &sp).unwrap();
+    write_checkpoint_as(&mut old, &main.chain_id, h, &main.tip_id(), &st, &sp, false).unwrap();
+    assert_eq!(&new[..8], b"NBCKPT02");
+    assert_eq!(&old[..8], b"NBCKPT01");
+    assert!(new.len() * 4 < old.len() * 3, "new {} bytes, old {} bytes", new.len(), old.len());
+    let (h2, id, st2, sp2) = read_checkpoint(&mut &new[..], &main.params, &main.chain_id).unwrap();
+    assert_eq!((h2, id), (h, main.tip_id()));
+    assert!(Arc::ptr_eq(&st2.model, &sp2.next), "the child's model is its parent's next model, once");
+    assert!(Arc::ptr_eq(&st2.bsum, &sp2.bsum_next), "and its bound sum");
+    for (a, b) in [(&st2, &st), (&sp2, &sp)] {
+        assert_eq!((a.model_root, a.next_root, a.weights_id), (b.model_root, b.next_root, b.weights_id));
+        assert_eq!((a.bind, a.bind_next, a.steps, a.time), (b.bind, b.bind_next, b.steps, b.time));
+        assert_eq!(a.next.weights_root(), b.next.weights_root());
+        assert_eq!(a.bsum.entries(), b.bsum.entries());
+    }
+    let (_, _, st1, sp1) = read_checkpoint(&mut &old[..], &main.params, &main.chain_id).expect("previous format");
+    assert_eq!((st1.model_root, st1.next_root, sp1.model_root), (st.model_root, st.next_root, sp.model_root));
+    let mut longer = new.clone();
+    longer.push(0);
+    assert!(read_checkpoint(&mut &longer[..], &main.params, &main.chain_id).is_err(), "a byte after the digest");
+    for at in (80..new.len()).step_by(new.len() / 17 + 1) {
+        let mut bad = new.clone();
+        bad[at] ^= 0x10;
+        assert!(read_checkpoint(&mut &bad[..], &main.params, &main.chain_id).is_err(), "flipped byte at {at}");
+    }
+}
+
 #[test]
 fn reorg_replays_from_checkpoints() {
     let mut main = state(false);
@@ -524,6 +564,36 @@ fn snapshot_roundtrip() {
     assert!(ChainState::read_snapshot(s.params.clone(), blocks.clone(), &mut &bad[..]).is_err());
     assert!(ChainState::read_snapshot(s.params.clone(), blocks[..24].to_vec(), &mut &bytes[..]).is_err());
     assert!(s.write_snapshot(&mut Vec::new()).is_err(), "height 17 is not a checkpoint");
+}
+
+// The state file in the current format (NBSTAT08) is smaller than the previous one, shares each checkpoint child's model
+// with its parent when read back, and a file of the previous format (NBSTAT07) reads to the same state; its height
+// is read from the raw header in both.
+#[test]
+fn snapshot_files_dedup_compress_and_still_read_the_old_format() {
+    let mut s = state(false);
+    grow_chain(&mut s, 24, 2);
+    let snap = s.snapshot().unwrap();
+    let (mut new, mut old) = (Vec::new(), Vec::new());
+    snap.write_as(&mut new, true).unwrap();
+    snap.write_as(&mut old, false).unwrap();
+    assert!(new.len() * 4 < old.len() * 3, "new {} bytes, old {} bytes", new.len(), old.len());
+    assert_eq!(ChainState::snapshot_height(&mut &new[..]), Some(24));
+    assert_eq!(ChainState::snapshot_height(&mut &old[..]), Some(24));
+    let blocks: Vec<Block> = (0..=24).map(|h| s.block_at(h).clone()).collect();
+    for bytes in [&new, &old] {
+        let r = ChainState::read_snapshot(s.params.clone(), blocks.clone(), &mut &bytes[..]).unwrap();
+        assert_eq!(r.tip_state().model_root, s.tip_state().model_root);
+        assert_eq!(r.tip_state().next_root, s.tip_state().next_root);
+        assert_eq!(r.state_at(23).unwrap().model_root, s.state_at(23).unwrap().model_root);
+        assert_eq!((r.chain_work(), r.utxos(), r.unspent_total()), (s.chain_work(), s.utxos(), s.unspent_total()));
+    }
+    let r = ChainState::read_snapshot(s.params.clone(), blocks.clone(), &mut &new[..]).unwrap();
+    let (tip, parent) = (r.tip_state(), r.state_at(23).unwrap());
+    assert!(Arc::ptr_eq(&tip.model, &parent.next), "one copy of the shared model after a read");
+    let mut longer = new.clone();
+    longer.extend_from_slice(&[0; 4]);
+    assert!(ChainState::read_snapshot(s.params.clone(), blocks, &mut &longer[..]).is_err(), "bytes after the end");
 }
 
 // NB_STACK_OVERRIDE (test runs): a stack triggered after block 30 activates at 36, the next checkpoint multiple at
