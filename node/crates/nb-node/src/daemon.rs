@@ -658,6 +658,9 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                                 Ok(s) => s,
                                 Err(e) => {
                                     log.frame_error(&format!("bad submission frame: {e}"));
+                                    // Every submission gets an answer: a client matches them to its submissions in
+                                    // order, and one left unanswered would shift every later answer.
+                                    let _ = send(&writer, &ResultMsg { accepted: false, code: 1 }.encode());
                                     continue;
                                 }
                             };
