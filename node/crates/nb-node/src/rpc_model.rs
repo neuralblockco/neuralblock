@@ -163,7 +163,9 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
     eprintln!("GPU {index}: testing it against the reference implementation before use (a minute or two)...");
     let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 512 << 20, 64)?;
     eprintln!("replay of listed shares on {}", ev.name());
-    Ok(Some(Arc::new(ev)))
+    // The round's running sums stay on the device while it has room, else on the host around the same device (a miner
+    // sharing the card leaves no room): either way a block's list is summed while its round runs.
+    Ok(Some(Arc::new(nb_pow::neuralhash::eval::HostFallback::new(Arc::new(ev)))))
 }
 
 /// Without the `cuda` feature `--gpu` is refused.

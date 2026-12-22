@@ -46,7 +46,7 @@ jobs:
           cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service
           cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
           cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib -- checkpoint snapshot
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib cpu_engine
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib -- cpu_engine resident_sums
       - name: Node tests
         run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
       - name: Node self tests

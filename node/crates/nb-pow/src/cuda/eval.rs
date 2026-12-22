@@ -557,7 +557,7 @@ impl GpuEvaluator {
     fn resident_off(&self, inner: &mut Inner, why: &str) {
         if !inner.resident_off {
             eprintln!(
-                "{}: resident round sums are off ({why}); every listed share is replayed when its block arrives",
+                "{}: resident round sums are off on the device ({why}); a node keeps them on the host instead",
                 self.device.label()
             );
         }

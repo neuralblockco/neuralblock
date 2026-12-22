@@ -253,6 +253,141 @@ pub struct HostResident {
     pub replayed: std::sync::atomic::AtomicUsize,
 }
 
+/// A device's resident running sums with a host fallback: the device keeps them while it has room (its own
+/// `resident_add` / `resident_list`); once it turns them off (its model and the sums do not fit side by side, e.g. a
+/// miner shares the card), they are kept on the host around the same device (`HostResident`: each batch's gradient
+/// sum is computed on the device and added to a host sum), so a block's list is still summed while its round runs and
+/// its commitment is ready in seconds (the node rules, minimum share list). A round that moves from the device to the
+/// host mid-way is reconciled at list time like any other (the listed shares the host sum lacks are replayed then).
+pub struct HostFallback {
+    device: Arc<dyn Evaluator>,
+    host: HostResident,
+}
+
+impl HostFallback {
+    pub fn new(device: Arc<dyn Evaluator>) -> HostFallback {
+        HostFallback { host: HostResident::new(device.clone()), device }
+    }
+
+    /// Whether the sums are on the host now.
+    pub fn on_host(&self) -> bool {
+        !self.device.has_resident_sums()
+    }
+
+    /// Attempts the host sums evaluated (tests).
+    pub fn host_replayed(&self) -> usize {
+        self.host.replayed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Evaluator for HostFallback {
+    fn tickets(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.tickets(state, weights_id, items, bind)
+    }
+
+    fn add_to_sum(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        sign: i8,
+        bind: Bind,
+        sum: &mut GradSum,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.add_to_sum(state, weights_id, items, sign, bind, sum)
+    }
+
+    fn read_sum(&self, sum: &mut GradSum) -> Result<(), EvalError> {
+        self.device.read_sum(sum)
+    }
+
+    fn is_reference(&self) -> bool {
+        self.device.is_reference()
+    }
+
+    fn in_service(&self) -> bool {
+        self.device.in_service()
+    }
+
+    fn report_mismatch(&self, why: &str) {
+        self.device.report_mismatch(why)
+    }
+
+    fn has_second_path(&self) -> bool {
+        self.device.has_second_path()
+    }
+
+    fn tickets_second(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.tickets_second(state, weights_id, items, bind)
+    }
+
+    fn add_to_sum_second(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        sign: i8,
+        bind: Bind,
+        sum: &mut GradSum,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.add_to_sum_second(state, weights_id, items, sign, bind, sum)
+    }
+
+    fn tiebreaker(&self) -> Option<Arc<dyn Evaluator>> {
+        self.device.tiebreaker()
+    }
+
+    fn has_resident_sums(&self) -> bool {
+        true
+    }
+
+    fn resident_add(
+        &self,
+        round: &[u8; 32],
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        if self.device.has_resident_sums() {
+            match self.device.resident_add(round, state, weights_id, items, bind) {
+                Ok(out) => return Ok(out),
+                // A real error of a device that still keeps sums: the caller replays the list in full.
+                Err(e) if self.device.has_resident_sums() => return Err(e),
+                // The device turned its sums off on this call: the host takes over from here.
+                Err(_) => {}
+            }
+        }
+        self.host.resident_add(round, state, weights_id, items, bind)
+    }
+
+    fn resident_list(
+        &self,
+        round: &[u8; 32],
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<(GradSum, Vec<Outcome>), EvalError> {
+        if self.device.has_resident_sums() {
+            return self.device.resident_list(round, state, weights_id, items, bind);
+        }
+        self.host.resident_list(round, state, weights_id, items, bind)
+    }
+}
+
 /// Rounds a backend keeps resident sums of (the two live rounds: the tip's and its parent's).
 pub const RESIDENT_ROUNDS: usize = 2;
 
@@ -588,6 +723,97 @@ mod tests {
 
     fn items(ds: &Arc<Dataset>, lane: usize, n: u8) -> Vec<Item> {
         (0..n).map(|i| Item { key: *blake3::hash(&[lane as u8, i, 7]).as_bytes(), lane, dataset: ds.clone() }).collect()
+    }
+
+    /// A device stand-in: the reference's attempts, with resident sums of its own until `off` is set (then it refuses
+    /// them, as a device whose model and sums no longer fit).
+    struct Device {
+        sums: HostResident,
+        off: std::sync::atomic::AtomicBool,
+    }
+
+    impl Evaluator for Device {
+        fn tickets(&self, s: &State, w: &[u8; 32], i: &[Item], b: Bind) -> Result<Vec<Outcome>, EvalError> {
+            Reference.tickets(s, w, i, b)
+        }
+        fn add_to_sum(
+            &self,
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            g: i8,
+            b: Bind,
+            sum: &mut GradSum,
+        ) -> Result<Vec<Outcome>, EvalError> {
+            Reference.add_to_sum(s, w, i, g, b, sum)
+        }
+        fn has_resident_sums(&self) -> bool {
+            !self.off.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn resident_add(
+            &self,
+            r: &[u8; 32],
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            b: Bind,
+        ) -> Result<Vec<Outcome>, EvalError> {
+            if !self.has_resident_sums() {
+                return Err(EvalError("no room".into()));
+            }
+            self.sums.resident_add(r, s, w, i, b)
+        }
+        fn resident_list(
+            &self,
+            r: &[u8; 32],
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            b: Bind,
+        ) -> Result<(GradSum, Vec<Outcome>), EvalError> {
+            if !self.has_resident_sums() {
+                return Err(EvalError("no room".into()));
+            }
+            self.sums.resident_list(r, s, w, i, b)
+        }
+    }
+
+    // A device without room for resident sums (a miner on the same card): the sums are kept on the host around it, and
+    // a list's sum is exactly the from-scratch sum of the list. A device that keeps its sums is used as is. A device
+    // that turns them off mid-round hands over to the host, and the list is still exact (reconciled at list time).
+    #[test]
+    fn resident_sums_fall_back_to_the_host_and_stay_exact() {
+        use std::sync::atomic::Ordering;
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let bind = Bind { level: 0, sum: &empty };
+        let round = [5u8; 32];
+        let list = items(&ds, 0, 6);
+        let mut want = GradSum::new(&profile);
+        let want_out = Reference.add_to_sum(&st, &wid, &list, 1, bind, &mut want).unwrap();
+        for case in ["device keeps them", "no room from the start", "turns off mid-round"] {
+            let dev = Arc::new(Device {
+                sums: HostResident::new(Arc::new(Reference)),
+                off: (case == "no room from the start").into(),
+            });
+            let fb = HostFallback::new(dev.clone());
+            assert!(fb.has_resident_sums(), "{case}: resident sums are always available");
+            fb.resident_add(&round, &st, &wid, &list[..3], bind).expect("first relay batch");
+            if case == "turns off mid-round" {
+                dev.off.store(true, Ordering::SeqCst);
+            }
+            fb.resident_add(&round, &st, &wid, &list[3..], bind).expect("second relay batch");
+            let (got, out) = fb.resident_list(&round, &st, &wid, &list, bind).expect("the list's sum");
+            assert_eq!(out, want_out, "{case}: outcomes");
+            assert_eq!(got.fingerprint(), want.fingerprint(), "{case}: the sum is exactly the list's");
+            assert_eq!(fb.on_host(), case != "device keeps them", "{case}");
+            match case {
+                "device keeps them" => assert_eq!(fb.host_replayed(), 0, "nothing on the host"),
+                "no room from the start" => assert_eq!(fb.host_replayed(), 6, "every share once, at relay time"),
+                _ => assert!(fb.host_replayed() >= 3, "the host took over the rest"),
+            }
+        }
     }
 
     // Risk: when the remote verifiers stop answering, every waiting call falls back to the CPU engine at once. Eight
