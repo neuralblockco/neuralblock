@@ -239,6 +239,22 @@ impl PeerSet {
             .unwrap_or(0)
     }
 
+    /// The height a majority of the peers that completed the handshake have shown (0 with none): the highest height
+    /// that more than half of them reach. One peer showing more than the rest (a claim, or a branch of its own) does
+    /// not move it; with a single peer it is that peer's height.
+    pub fn confirmed_peer_height(&self) -> u32 {
+        let mut heights: Vec<u32> = self
+            .peers
+            .lock()
+            .expect("peer lock")
+            .values()
+            .filter(|e| e.info.handshake)
+            .map(|e| e.info.height)
+            .collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        heights.get(heights.len() / 2).copied().unwrap_or(0)
+    }
+
     /// Whether session `id` said it is a full node.
     pub(crate) fn is_full(&self, id: u64) -> bool {
         self.peers.lock().expect("peer lock").get(&id).is_some_and(|e| e.info.full)

@@ -233,6 +233,10 @@ pub struct NetworkParams {
     /// `SYNC_MIN_SOURCES`: full-node peers in distinct network groups that must offer the same sync point before a
     /// ledger node takes it (the node rules).
     pub sync_min_sources: usize,
+    /// The release's checkpoints, (height, block id), ascending (node policy, the node rules): a block at a checkpoint
+    /// height must be that block, no branch may fork below the last one once the node has passed it, and a node below
+    /// the last one gives no mining work. Only blocks every honest node already holds; empty on a new network.
+    pub checkpoints: Vec<(u32, [u8; 32])>,
 }
 
 impl NetworkParams {
@@ -487,8 +491,33 @@ impl Network {
             assume_valid: None,
             min_chain_work: nb_chain::Work::ZERO,
             sync_min_sources: sync_min_sources(self),
+            checkpoints: checkpoints(self),
         })
     }
+}
+
+/// Testnet checkpoints: blocks of the public testnet that every branch it has had shares (node policy).
+const TESTNET_CHECKPOINTS: [(u32, &str); 3] = [
+    (40, "413dfcf63704478f8db47c718cabc66f32462fa21aad2b263bc25b1d9627c61c"),
+    (100, "8c14e53ec271bb0c28434492f401415e56c653a8148a5595effeef61dfa6fcb4"),
+    (140, "f79646bcdbba287bc639e3f4c4e651a2fc8a2a6d15ea7d799350308cb6b1f509"),
+];
+
+/// The checkpoints of a network, ascending: testnet's; none yet on mainnet and regtest.
+fn checkpoints(network: Network) -> Vec<(u32, [u8; 32])> {
+    let list: &[(u32, &str)] = match network {
+        Network::Testnet => &TESTNET_CHECKPOINTS,
+        Network::Mainnet | Network::Regtest => &[],
+    };
+    list.iter()
+        .map(|(h, id)| {
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&id[2 * i..2 * i + 2], 16).expect("checkpoint id is hex");
+            }
+            (*h, out)
+        })
+        .collect()
 }
 
 /// The regtest network parameters (tests and local runs).
@@ -507,6 +536,18 @@ pub type SharedDataset = Arc<nb_pow::neuralhash::Dataset>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_are_ascending_above_genesis_and_only_on_testnet() {
+        let t = checkpoints(Network::Testnet);
+        assert_eq!(t.iter().map(|c| c.0).collect::<Vec<_>>(), vec![40, 100, 140]);
+        assert!(t.windows(2).all(|w| w[0].0 < w[1].0), "ascending");
+        assert!(t.iter().all(|c| c.0 > 0 && c.1 != [0; 32]), "above the genesis block, real ids");
+        let hex: String = t[2].1.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, TESTNET_CHECKPOINTS[2].1, "the id bytes are the hex as printed by getblockhash");
+        assert!(checkpoints(Network::Mainnet).is_empty());
+        assert!(checkpoints(Network::Regtest).is_empty());
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
