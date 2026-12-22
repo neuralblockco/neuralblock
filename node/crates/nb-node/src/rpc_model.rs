@@ -156,8 +156,11 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
         return Ok(Some(remote_backend(cfg)));
     }
     let Some(index) = cfg.gpu else { return Ok(None) };
+    eprintln!("GPU {index}: finding the device");
     let device =
         nb_pow::cuda::devices().into_iter().find(|d| d.index == index).ok_or(format!("there is no GPU {index}"))?;
+    // The self-test runs every kernel path against the reference before the device is used: a minute or two.
+    eprintln!("GPU {index}: testing it against the reference implementation before use (a minute or two)...");
     let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 512 << 20, 64)?;
     eprintln!("replay of listed shares on {}", ev.name());
     Ok(Some(Arc::new(ev)))
