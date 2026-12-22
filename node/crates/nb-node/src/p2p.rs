@@ -239,6 +239,11 @@ impl PeerSet {
             .unwrap_or(0)
     }
 
+    /// The peers that completed the handshake.
+    pub fn handshaken(&self) -> usize {
+        self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake).count()
+    }
+
     /// The height a majority of the peers that completed the handshake have shown (0 with none): the highest height
     /// that more than half of them reach. One peer showing more than the rest (a claim, or a branch of its own) does
     /// not move it; with a single peer it is that peer's height.

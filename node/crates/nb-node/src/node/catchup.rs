@@ -7,6 +7,8 @@
 //! at every new tip), as Bitcoin Core's `IsInitialBlockDownload`:
 //! - its tip is recent: not older than the maximum tip age (Bitcoin Core's and btcd's 24 hours, `-maxtipage`);
 //! - it has passed the release's last checkpoint (btcd: not current below the latest checkpoint);
+//! - it has a peer that completed the handshake, so it knows a height to sync to: before its peers answer, a node that
+//!   restarted behind would otherwise see no peer ahead and leave at once (btcd: no sync peer, so probably current);
 //! - it has reached the sync height: at most one block (in flight) below the height a majority of its peers show.
 //!   Its own height counts only blocks it checked in full, every listed share replayed. btcd is not current below its
 //!   sync peer's height; Bitcoin Core 0.10-0.13 stayed in its initial download while more than 144 blocks below
@@ -58,6 +60,9 @@ impl Node {
         let checkpoint = self.last_checkpoint();
         if height < checkpoint {
             return Some(format!("height {height} is below the last checkpoint ({checkpoint})"));
+        }
+        if self.peers.handshaken() == 0 {
+            return Some(format!("height {height}, waiting for a peer to show its height"));
         }
         let target = self.peers.confirmed_peer_height();
         if target > height.saturating_add(1) {

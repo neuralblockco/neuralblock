@@ -20,6 +20,7 @@ use nb_chain::demo;
 use nb_node::Node;
 use nb_node::daemon::WorkHandle;
 use nb_node::node::{JOB_REFRESH_SECS, MAX_TIP_AGE, now};
+use nb_node::p2p::P2PHandle;
 use nb_node::style::{ColorMode, Live, Log};
 use nb_work::frames::{FrameOut, MSG_JOB, MSG_STOP, parse_frame};
 
@@ -60,6 +61,15 @@ fn gated(tag: &str) -> (Node, std::path::PathBuf) {
     (node, dir)
 }
 
+/// A peer of `node` that shows the node's own height (handshake complete), and the node's listener.
+fn level_peer(node: &Node) -> (P2PHandle, TcpStream) {
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let peer = wire::connect(node, p2p.addr, 1, node.height());
+    assert!(wait_for(|| node.peer_count() == 1, 10), "the peer completed the handshake");
+    std::thread::sleep(Duration::from_millis(200));
+    (p2p, peer)
+}
+
 /// The work service of `node` with one miner connected.
 fn miner_of(node: &Node) -> (WorkHandle, TcpStream) {
     let live = Live::new();
@@ -88,6 +98,7 @@ fn tip_age_steps_as_bitcoin_cores_feature_maxtipage() {
     for age in [MAX_TIP_AGE, 20 * 3600, 10 * 3600, 5 * 3600, 2 * 3600, 3600] {
         let (node, dir) = gated("catchup-maxtipage");
         accept_all(&node, &Builder::of(&node).blocks(2, 600));
+        let _peer = level_peer(&node);
         if age != MAX_TIP_AGE {
             node.set_max_tip_age(age);
         }
@@ -109,6 +120,11 @@ fn tip_age_steps_as_bitcoin_cores_feature_maxtipage() {
 fn leaving_the_initial_sync_is_latched() {
     let (node, dir) = gated("catchup-latch");
     let t = tip_time(&node);
+    let (p2p, peer) = level_peer(&node);
+    assert_eq!(node.initial_sync(t + 60), None);
+    // The peer leaves: still out of the initial sync.
+    drop((peer, p2p));
+    assert!(wait_for(|| node.peer_count() == 0, 10));
     assert_eq!(node.initial_sync(t + 60), None);
     // A month without a block: still out of the initial sync, as Bitcoin Core's latch (a slow network keeps its miners).
     assert_eq!(node.behind(t + 30 * MAX_TIP_AGE), None);
@@ -127,8 +143,9 @@ fn a_fresh_node_long_after_launch_gives_no_work_at_genesis() {
         assert!(node.make_job(demo::MINER_LOCK, 0, later).is_err());
         assert!(node.current_job(demo::MINER_LOCK, 0, later).is_err());
     }
-    // At launch the genesis block is recent: a new network starts mining.
+    // At launch the genesis block is recent: a new network starts mining once its nodes are connected.
     let (fresh, dir2) = gated("catchup-launch");
+    let _peer = level_peer(&fresh);
     assert_eq!(fresh.behind(tip_time(&fresh) + 60), None);
     drop(node);
     drop(fresh);
@@ -181,15 +198,15 @@ fn a_synced_node_is_never_held_by_peers_ahead() {
     // only the reorg rules decide between branches.
     let (node, dir) = gated("catchup-synced");
     let t = tip_time(&node);
-    assert_eq!(node.behind(t + 60), None, "caught up at start: a recent tip and no peer ahead");
-    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let (p2p, level) = level_peer(&node);
+    assert_eq!(node.behind(t + 60), None, "caught up: a recent tip and a peer at the same height");
     let far = wire::connect(&node, p2p.addr, 1, 10_000);
     let far2 = wire::connect(&node, p2p.addr, 1, 10_000);
-    assert!(wait_for(|| node.peer_count() == 2, 10));
+    assert!(wait_for(|| node.peer_count() == 3, 10));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(node.behind(t + 60), None);
     assert!(node.make_job(demo::MINER_LOCK, 0, t + 60).is_ok());
-    drop((far, far2, p2p));
+    drop((far, far2, level, p2p));
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }
@@ -235,7 +252,9 @@ fn miners_get_a_stop_and_no_job_during_the_sync_and_work_once_it_ends() {
     node.refresh_miner_jobs(now() + 2 * JOB_REFRESH_SECS);
     assert!(!frames_within(&mut miner, Duration::from_secs(2)).contains(&MSG_JOB), "still none at the next refresh");
     assert_eq!(node.miner_count(), 1, "the session stays open");
-    // A recent block arrives: the initial sync ends and the push for the new tip brings the miner work again.
+    // A peer at the node's height, then a recent block: the initial sync ends and the push for the new tip brings the
+    // miner work again.
+    let _peer = level_peer(&node);
     let gap = now() - tip_time(&node) - 30;
     let recent = Builder::of(&node).next(gap);
     node.accept_block(recent).expect("a recent block");
@@ -284,6 +303,25 @@ fn peers_on_a_branch_the_node_never_follows_keep_it_syncing_until_released() {
     node.set_catchup_gate(false);
     assert_eq!(node.behind(t + 60), None, "--mine-while-behind releases it");
     drop((a, b, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_with_a_recent_tip_waits_for_a_peer_before_it_leaves_the_sync() {
+    // Critical: right after a restart no peer has answered yet, so none shows a height above the node's. A node that
+    // restarted behind would leave its initial sync in its first second and mine on its old tip. It waits for a peer.
+    let (node, dir) = gated("catchup-wait-peer");
+    let t = tip_time(&node);
+    for _ in 0..3 {
+        let why = node.behind(t + 60).expect("no peer yet: still syncing");
+        assert!(why.contains("waiting for a peer"), "{why}");
+    }
+    // The first peer shows 40 blocks more: still syncing, now for the height.
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let ahead = wire::connect(&node, p2p.addr, 1, 40);
+    assert!(wait_for(|| node.behind(t + 60).is_some_and(|w| w.contains("most peers show 40")), 10));
+    drop((ahead, p2p));
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }

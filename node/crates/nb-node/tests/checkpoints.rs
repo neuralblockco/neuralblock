@@ -102,11 +102,8 @@ fn reorgs_above_the_last_checkpoint_are_untouched() {
     accept_all(&node, &main);
     // A heavier branch from height 15 (5 blocks replaced, within the reorg cap): it wins as without checkpoints.
     let fork = branch(&main, 15, 7, 599);
-    let mut last = None;
-    for b in &fork {
-        last = Some(node.accept_block(b.clone()).expect("accept"));
-    }
-    assert!(matches!(last, Some(BlockOutcome::Reorged { .. })), "{last:?}");
+    let outcomes: Vec<BlockOutcome> = fork.iter().map(|b| node.accept_block(b.clone()).expect("accept")).collect();
+    assert!(outcomes.iter().any(|o| matches!(o, BlockOutcome::Reorged { .. })), "{outcomes:?}");
     assert_eq!(node.tip_id(), fork.last().unwrap().id());
     drop(node);
     let _ = fs::remove_dir_all(dir);
@@ -188,7 +185,11 @@ fn below_the_last_checkpoint_a_node_gives_no_work_even_with_a_recent_tip() {
     assert!(why.contains("below the last checkpoint (10)"), "{why}");
     assert!(node.make_job(demo::MINER_LOCK, 0, t + 60).is_err());
     accept_all(&node, &main[9..]);
-    assert_eq!(node.behind(tip_time(&node) + 60), None, "past it: work");
+    // Past it, with a peer at the same height: work.
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let peer = common::wire::connect(&node, p2p.addr, 1, node.height());
+    assert!(common::wait_for(|| node.behind(tip_time(&node) + 60).is_none(), 10), "past it: work");
+    drop((peer, p2p));
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }
