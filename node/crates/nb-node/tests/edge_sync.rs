@@ -211,6 +211,166 @@ fn implausible_sync_heights_are_refused() {
     }
 }
 
+// Blocks faster than this node's own spacing (an idle network catching up, as on the testnet): a sync point past the
+// node's own plausible height is taken when two independent network groups agree on it and it stays within the time
+// schedule; a lone peer cannot use that path, and nothing past the schedule cap is taken however many agree.
+#[test]
+fn a_sync_point_past_the_own_spacing_needs_two_groups_and_the_schedule() {
+    let (da, dl) = (temp_dir("es-sched-a"), temp_dir("es-sched-l"));
+    let blocks = Builder::new().blocks(3, 600);
+    let a = open_with(&da, test_network(), false);
+    for blk in &blocks {
+        a.accept_block(blk.clone()).unwrap();
+    }
+    let info = payload(&a.serve_getwsnap().unwrap());
+    let at = |h: u64| {
+        let mut p = info.clone();
+        p[..4].copy_from_slice(&(h as u32).to_le_bytes());
+        p
+    };
+    // A chain whose genesis is a day old and whose tip is the genesis block: the node's own spacing allows about
+    // 2 · 144 + 12 blocks, the schedule cap 144 + 480 (as a ledger node whose tip is recent while blocks came fast).
+    let recent = |mut n: NetworkParams| {
+        n.chain.genesis_time = nb_node::node::now() - 86_400;
+        n.genesis = nb_chain::demo::genesis(&n.chain, b"recent genesis");
+        n
+    };
+    let l = ledger_of(&dl, recent(quorum_network()));
+    let own = l.plausible_sync_height();
+    let cap = l.schedule_cap();
+    assert!(cap > own + 100, "the schedule allows more than the node's own spacing ({own}, {cap})");
+    let fast = own + 50;
+    // A lone peer past the own spacing: recorded, not taken.
+    for peer in 1..=4 {
+        assert!(l.sync_request(peer, 100, false).is_some());
+    }
+    assert!(l.take_wsnapinfo_from(&at(fast), 1, ip("203.0.113.5")));
+    assert_eq!(l.sync_height(), None, "one group alone cannot go past the own spacing");
+    // A second group agrees: taken.
+    assert!(l.take_wsnapinfo_from(&at(fast), 2, ip("198.51.100.7")));
+    assert_eq!(l.sync_height(), Some(fast as u32), "two independent groups, within the schedule");
+    drop(l);
+    // Past the schedule cap: refused, whatever the agreement.
+    let dl2 = temp_dir("es-sched-l2");
+    let l2 = ledger_of(&dl2, recent(quorum_network()));
+    let far = l2.schedule_cap() + 10;
+    for peer in 1..=3 {
+        assert!(l2.sync_request(peer, 100, false).is_some());
+    }
+    for (peer, addr) in [(1u64, "203.0.113.5"), (2, "198.51.100.7"), (3, "192.0.2.9")] {
+        assert!(l2.take_wsnapinfo_from(&at(far), peer, ip(addr)));
+    }
+    assert_eq!(l2.sync_height(), None, "no agreement takes a sync point past the schedule cap");
+    drop((a, l2));
+    for d in [da, dl, dl2] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+// The schedule cap follows the time since the genesis block: the expected heights plus 40 half-lives of blocks.
+#[test]
+fn the_schedule_cap_is_the_time_schedule_plus_forty_half_lives() {
+    let dl = temp_dir("es-cap");
+    let l = ledger_of(&dl, test_network());
+    let c = &l.network().chain;
+    let spacing = c.target_spacing as u64;
+    let since = nb_node::node::now().saturating_sub(c.genesis_time);
+    let expected = since / spacing + 40 * (c.half_life as u64).div_ceil(spacing);
+    let cap = l.schedule_cap();
+    assert!(cap == expected || cap == expected + 1, "{cap} vs {expected} (one block of clock drift allowed)");
+    drop(l);
+    let _ = std::fs::remove_dir_all(dl);
+}
+
+// Blocks faster than a download (as on the testnet: every 10-20 s): a full node replaces its offer every few blocks and
+// kept only the one before, so a download in progress lost its offer and stalled. An offer still being downloaded is
+// now served after two replacements; one nobody downloads is still let go.
+#[test]
+fn an_offer_being_downloaded_is_served_after_the_tip_moves_twice() {
+    let da = temp_dir("es-retired-a");
+    let mut builder = Builder::new();
+    let a = open_with(&da, test_network(), false);
+    for blk in builder.blocks(6, 600) {
+        a.accept_block(blk).unwrap();
+    }
+    let info = payload(&a.serve_getwsnap().unwrap());
+    let (height, id) = (u32::from_le_bytes(info[..4].try_into().unwrap()), info[4..36].to_vec());
+    let n = u32::from_le_bytes(info[36..40].try_into().unwrap()) as usize;
+    let ask = |piece: u32| {
+        let mut p = height.to_le_bytes().to_vec();
+        p.extend_from_slice(&id);
+        p.extend_from_slice(&piece.to_le_bytes());
+        a.serve_getwsnappc(&p)
+    };
+    assert!(ask(0).is_some(), "the current offer serves its pieces");
+    // Two replacements (every SNAP_REFRESH = 3 blocks): the offer leaves `prev`.
+    for _ in 0..2 {
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+        let now = payload(&a.serve_getwsnap().unwrap());
+        assert_ne!(u32::from_le_bytes(now[..4].try_into().unwrap()), height, "a newer offer");
+    }
+    assert!(ask((n.saturating_sub(1)) as u32).is_some(), "still served while its download goes on");
+    // An offer never downloaded is let go after two replacements, as before.
+    let idle = payload(&a.serve_getwsnap().unwrap());
+    let idle_h = u32::from_le_bytes(idle[..4].try_into().unwrap());
+    for _ in 0..2 {
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+        let _ = a.serve_getwsnap().unwrap();
+    }
+    let mut p = idle_h.to_le_bytes().to_vec();
+    p.extend_from_slice(&idle[4..36]);
+    p.extend_from_slice(&0u32.to_le_bytes());
+    assert!(a.serve_getwsnappc(&p).is_none(), "an offer nobody downloads is not kept");
+    drop(a);
+    let _ = std::fs::remove_dir_all(da);
+}
+
+// Gaming: a peer asks for one piece of every offer it has seen, each within the stall time, so every replaced offer
+// counts as "being downloaded". Each one is a full copy of the weights; kept without a bound they would grow until the
+// node runs out of memory. Only the RETIRED_MAX newest retired offers are kept: the oldest touched offer goes.
+#[test]
+fn a_peer_touching_every_old_offer_cannot_keep_them_all() {
+    let da = temp_dir("es-retired-flood");
+    let mut builder = Builder::new();
+    let a = open_with(&da, test_network(), false);
+    for blk in builder.blocks(6, 600) {
+        a.accept_block(blk).unwrap();
+    }
+    let ask = |height: u32, id: &[u8], piece: u32| {
+        let mut p = height.to_le_bytes().to_vec();
+        p.extend_from_slice(id);
+        p.extend_from_slice(&piece.to_le_bytes());
+        a.serve_getwsnappc(&p)
+    };
+    let mut seen: Vec<(u32, Vec<u8>)> = Vec::new();
+    let rounds = nb_node::sync::RETIRED_MAX + 4;
+    for _ in 0..rounds {
+        let info = payload(&a.serve_getwsnap().unwrap());
+        seen.push((u32::from_le_bytes(info[..4].try_into().unwrap()), info[4..36].to_vec()));
+        // The attacker touches every offer it has seen, each round.
+        for (h, id) in &seen {
+            let _ = ask(*h, id, 0);
+        }
+        for blk in builder.blocks(3, 600) {
+            a.accept_block(blk).unwrap();
+        }
+    }
+    let _ = a.serve_getwsnap().unwrap();
+    let served = seen.iter().filter(|(h, id)| ask(*h, id, 0).is_some()).count();
+    // The current offer, its `prev`, and at most RETIRED_MAX retired ones.
+    assert!(served <= nb_node::sync::RETIRED_MAX + 2, "{served} offers still held of {}", seen.len());
+    let (newest_h, newest_id) = seen.last().unwrap();
+    assert!(ask(*newest_h, newest_id, 0).is_some(), "the newest touched offer is still served");
+    let (oldest_h, oldest_id) = &seen[0];
+    assert!(ask(*oldest_h, oldest_id, 0).is_none(), "the oldest one is let go despite the requests");
+    drop(a);
+    let _ = std::fs::remove_dir_all(da);
+}
+
 // Restart in the middle of a sync: a ledger node that connected 14 blocks below its sync point (a checkpoint at 12)
 // and stops before reaching it must open again on its stored chain.
 #[test]
@@ -343,7 +503,7 @@ fn malformed_and_unusable_offers() {
 
 // Pieces (`getwsnappc`) off the offer get nothing: before any offer, past the last piece, another height or block id,
 // a payload of 39 or 41 bytes. The offer stays while the tip moves less than three blocks, then follows the tip; the
-// offer before stays servable, older ones do not.
+// offer before stays servable, and older ones while a download still uses them.
 #[test]
 fn pieces_off_the_offer_are_not_served() {
     let da = temp_dir("es-pieces");
@@ -383,7 +543,9 @@ fn pieces_off_the_offer_are_not_served() {
     let newer = payload(&a.serve_getwsnap().unwrap());
     assert_eq!(u32::from_le_bytes(newer[..4].try_into().unwrap()), 10);
     assert!(a.serve_getwsnappc(&req(h7, &id7, 0)).is_some(), "the offer before (7) is served");
-    assert!(a.serve_getwsnappc(&req(h, &id, 0)).is_none(), "the one before that (4) is gone");
+    // The one before that (4) served a piece a moment ago: a download still uses it, so it is kept (an offer nobody
+    // downloads is let go: an_offer_being_downloaded_is_served_after_the_tip_moves_twice).
+    assert!(a.serve_getwsnappc(&req(h, &id, 0)).is_some(), "the one before that (4) is kept while downloaded");
     drop(a);
     let _ = std::fs::remove_dir_all(&da);
 }

@@ -89,6 +89,9 @@ pub struct PeerInfo {
     /// A block-only session (`version` services bit 1 on either side): blocks and what checking them needs, but no
     /// transactions, shares or addresses (as Bitcoin Core's block-relay-only connections).
     pub block_only: bool,
+    /// The random nonce of the peer's `version`: one per node process, so two sessions with the same nonce are one
+    /// node (an inbound and an outbound connection to the same peer). 0 before its `version`.
+    pub nonce: u64,
 }
 
 /// One connected session. Relays from other threads and the session thread
@@ -175,6 +178,7 @@ impl PeerSet {
                     handshake: false,
                     full: false,
                     block_only: false,
+                    nonce: 0,
                 },
                 writer,
                 started: Instant::now(),
@@ -237,28 +241,6 @@ impl PeerSet {
             .map(|e| e.info.height)
             .max()
             .unwrap_or(0)
-    }
-
-    /// The peers that completed the handshake.
-    pub fn handshaken(&self) -> usize {
-        self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake).count()
-    }
-
-    /// The height to sync to for a node at height `own`: the highest height that more than half of the handshaken
-    /// peers at or above `own` reach (`own` when there are none). Peers below `own` are syncing themselves and say
-    /// nothing about whether the node is behind; one peer showing more than the rest (a claim, or a branch of its own)
-    /// does not move it; with a single such peer it is that peer's height.
-    pub fn sync_height(&self, own: u32) -> u32 {
-        let mut heights: Vec<u32> = self
-            .peers
-            .lock()
-            .expect("peer lock")
-            .values()
-            .filter(|e| e.info.handshake && e.info.height >= own)
-            .map(|e| e.info.height)
-            .collect();
-        heights.sort_unstable_by(|a, b| b.cmp(a));
-        heights.get(heights.len() / 2).copied().unwrap_or(own)
     }
 
     /// Whether session `id` said it is a full node.
@@ -824,6 +806,7 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                     info.block_only = block_only;
                     info.version = v.protocol;
                     info.height = v.height;
+                    info.nonce = v.nonce;
                     info.user_agent = v.user_agent.clone();
                     info.full = v.services & SERVICE_FULL != 0;
                 });

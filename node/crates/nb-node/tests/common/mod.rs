@@ -133,13 +133,19 @@ pub mod wire {
     use nb_node::Node;
     use nb_node::p2p::encode_message;
 
-    /// A `version` payload as `node`'s network expects it: protocol, height, nonce, genesis id, port 0, `services`
-    /// (bit 0: a full node) and a short user agent.
+    /// A `version` payload as `node`'s network expects it: protocol, height, a nonce of its own (each raw peer is a
+    /// node of its own), genesis id, port 0, `services` (bit 0: a full node) and a short user agent.
     pub fn version(node: &Node, services: u8, height: u32) -> Vec<u8> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5EED_0000_0000_0001);
+        version_as(node, services, height, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// As `version`, with the given nonce: two sessions with one nonce are one node connected twice.
+    pub fn version_as(node: &Node, services: u8, height: u32, nonce: u64) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&node.network().protocol_version.to_le_bytes());
         v.extend_from_slice(&height.to_le_bytes());
-        v.extend_from_slice(&0x5EED_0000_0000_0001u64.to_le_bytes());
+        v.extend_from_slice(&nonce.to_le_bytes());
         v.extend_from_slice(&node.chain_id());
         v.extend_from_slice(&0u16.to_le_bytes());
         v.push(services);
@@ -166,9 +172,18 @@ pub mod wire {
 
     /// Connects to `addr` and completes the handshake as a peer of the given kind and height (`version`, `verack`).
     pub fn connect(node: &Node, addr: SocketAddr, services: u8, height: u32) -> TcpStream {
+        handshake(node, addr, &version(node, services, height))
+    }
+
+    /// As `connect`, as the node with the given `version` nonce (a second session of the same node).
+    pub fn connect_as(node: &Node, addr: SocketAddr, services: u8, height: u32, nonce: u64) -> TcpStream {
+        handshake(node, addr, &version_as(node, services, height, nonce))
+    }
+
+    fn handshake(node: &Node, addr: SocketAddr, version: &[u8]) -> TcpStream {
         let mut s = TcpStream::connect(addr).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        assert!(send(&mut s, node, "version", &version(node, services, height)));
+        assert!(send(&mut s, node, "version", version));
         assert!(send(&mut s, node, "verack", &[]));
         s
     }

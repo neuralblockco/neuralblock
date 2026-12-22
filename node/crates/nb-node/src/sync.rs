@@ -51,6 +51,13 @@ const PIECE_STALL_SECS: u64 = 120;
 /// so that a far-away (fake) sync point cannot keep the node connecting blocks without their checks.
 const REACH_BASE_SECS: u64 = 600;
 const PER_BLOCK_MS: u64 = 50;
+/// Half-lives an offer backed by several independent full nodes may lead the time schedule (`schedule_cap`): every
+/// half-life of blocks ahead of the schedule doubles the difficulty (ASERT), so 40 of them (2^40 times the anchor work)
+/// is beyond any real network, honest or not.
+const SCHEDULE_LEAD_HALF_LIVES: u64 = 40;
+/// Seconds between two default log lines about ignored sync point offers.
+const OFFER_LOG_SECS: u64 = 600;
+
 /// Pieces a full node serves one session of one sync point: at least this many, and twice the sync point's piece count
 /// (room for retries); further requests for it on the session are ignored. A newer sync point starts a new count.
 pub const SERVE_LIMIT: usize = 900;
@@ -65,6 +72,23 @@ pub struct SnapCache {
     pub made: Instant,
     /// The offer this one replaced, still served to the downloads that started on it.
     pub prev: Option<Arc<SnapCache>>,
+    /// When it last served a piece (Unix seconds, 0: never): an offer still being downloaded is kept after it is
+    /// replaced (`retired`), so a download is not cut off when blocks come faster than it completes.
+    pub served: std::sync::atomic::AtomicU64,
+}
+
+/// Offers replaced while ledger nodes were downloading them: kept and served until no piece of them was asked for
+/// `PIECE_STALL_SECS`. With blocks every 10-20 s an offer was replaced twice (every `SNAP_REFRESH` blocks, the one
+/// before kept) before a 242-piece download finished, and every download stalled.
+pub(crate) type Retired = Mutex<Vec<Arc<SnapCache>>>;
+
+/// The most retired offers kept, newest first kept: each holds a full copy of the encoded weights, and a peer that asks
+/// for one piece of every old offer within `PIECE_STALL_SECS` would otherwise keep all of them in memory.
+pub const RETIRED_MAX: usize = 2;
+
+fn recently_served(c: &SnapCache) -> bool {
+    let at = c.served.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && crate::node::now().saturating_sub(at) <= PIECE_STALL_SECS
 }
 
 /// A ledger node's sync point and the pieces it holds.
@@ -101,6 +125,10 @@ pub struct SyncState {
     pub asked: HashMap<u64, Instant>,
     /// The offers of the current round.
     pub offers: Vec<Offer>,
+    /// When an ignored offer was last logged by default (`OFFER_LOG_SECS`).
+    pub offer_logged: Option<Instant>,
+    /// When a stuck round was last logged by default (`OFFER_LOG_SECS`).
+    pub stuck_logged: Option<Instant>,
 }
 
 /// Where a ledger node records the height of its installed sync point (LE32).
@@ -236,6 +264,19 @@ impl Node {
         own as u64 + (SYNC_GAP as u64).max(2 * elapsed / spacing) + MAX_REORG as u64
     }
 
+    /// The highest height the chain's time schedule allows now, whatever the block times so far: the heights ASERT
+    /// expects since the genesis time (`target_spacing` each, the chain average at any lane count) plus
+    /// `SCHEDULE_LEAD_HALF_LIVES` half-lives of blocks, since each half-life of blocks ahead of the schedule doubles the
+    /// difficulty. Honest blocks may come far faster than the target for a while (an easy start, or a network that sat
+    /// idle and catches up), so a ledger node's own spacing can refuse the real chain's sync points; this bound cannot.
+    pub fn schedule_cap(&self) -> u64 {
+        let c = &self.network.chain;
+        let spacing = c.target_spacing.max(1) as u64;
+        let since = crate::node::now().saturating_sub(c.genesis_time);
+        let half_life_blocks = (c.half_life.max(1) as u64).div_ceil(spacing);
+        since / spacing + SCHEDULE_LEAD_HALF_LIVES * half_life_blocks
+    }
+
     /// A ledger node that is new (its tip is the genesis block, and `peer_height` is at least `SYNC_GAP`) or `stuck`
     /// (its block checks were Unavailable for `STALE`) asks for a sync point: the first call opens a round, which asks
     /// session `peer` (the frame returned, for the caller to write) and every other full-node peer (sent here); later
@@ -265,6 +306,14 @@ impl Node {
         s.last_ask = Some(now);
         s.asked.clear();
         s.offers.clear();
+        if stuck && s.stuck_logged.is_none_or(|t| t.elapsed().as_secs() >= OFFER_LOG_SECS) {
+            s.stuck_logged = Some(now);
+            eprintln!(
+                "nb-node: ledger sync: blocks above height {height} cannot be checked yet (no update or weights from \
+                 the peers): asking {} full-node peer(s) for a sync point",
+                others.len() + 1
+            );
+        }
         s.asked.insert(peer, now);
         for id in &others {
             s.asked.insert(*id, now);
@@ -303,7 +352,17 @@ impl Node {
                 let bytes = nb_chain::ledger::encode_weights(&st.model.weights_only());
                 let pieces: Vec<Vec<u8>> = bytes.chunks(SNAP_PIECE).map(<[u8]>::to_vec).collect();
                 let hashes = pieces.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
-                // Only the one before is kept (its own `prev` dropped), so at most two offers are held.
+                // The offer before the previous one leaves `prev` now: kept while a download still uses it.
+                if let Some(gone) = c.as_ref().and_then(|cur| cur.prev.clone()).filter(|g| recently_served(g)) {
+                    self.wsnap_retired.lock().expect("retired offers").push(gone);
+                }
+                {
+                    let mut retired = self.wsnap_retired.lock().expect("retired offers");
+                    retired.retain(|r| recently_served(r));
+                    let over = retired.len().saturating_sub(RETIRED_MAX);
+                    retired.drain(..over);
+                }
+                // Only the one before is kept as `prev` (its own `prev` dropped).
                 let prev = c.take().map(|old| match Arc::try_unwrap(old) {
                     // Moved when nothing else holds it (no copy of its pieces).
                     Ok(mut o) => {
@@ -317,10 +376,21 @@ impl Node {
                         hashes: old.hashes.clone(),
                         made: old.made,
                         prev: None,
+                        served: std::sync::atomic::AtomicU64::new(
+                            old.served.load(std::sync::atomic::Ordering::Relaxed),
+                        ),
                     }),
                 });
-                *c =
-                    Some(Arc::new(SnapCache { height, id: self.tip_id(), pieces, hashes, made: Instant::now(), prev }));
+
+                *c = Some(Arc::new(SnapCache {
+                    height,
+                    id: self.tip_id(),
+                    pieces,
+                    hashes,
+                    made: Instant::now(),
+                    prev,
+                    served: std::sync::atomic::AtomicU64::new(0),
+                }));
             }
             c.clone().expect("set above")
         };
@@ -343,6 +413,11 @@ impl Node {
     /// above its tip that is plausible; it becomes the sync point once `sync_min_sources` sessions in distinct network
     /// groups offered the same height, block id and piece hashes, or at once when it names the release's
     /// `assume_valid` anchor.
+    ///
+    /// Plausible: within `plausible_sync_height` (the node's own spacing since its tip), or, for an offer that at least
+    /// two distinct network groups (and `sync_min_sources`) agree on, within `schedule_cap`. The second path is the
+    /// real chain after fast blocks (an idle network catching up): a lone peer cannot use it, and no chain can lead the
+    /// schedule by that much.
     pub fn take_wsnapinfo_from(&self, p: &[u8], from: u64, ip: Option<IpAddr>) -> bool {
         let Some(sync) = self.sync_state() else { return true };
         if p.len() < 40 {
@@ -359,6 +434,7 @@ impl Node {
         let own = self.height();
         let usable = height > own || (height == own && tip.assumed && self.tip_id() == id);
         let plausible = height as u64 <= self.plausible_sync_height();
+        let within_schedule = height as u64 <= self.schedule_cap();
         let mut s = sync.lock().expect("sync lock");
         // Only an answer to this node's own recent request to that peer: an unasked offer could otherwise switch a
         // synced node back to connecting blocks without their checks.
@@ -368,10 +444,19 @@ impl Node {
             return true;
         }
         s.asked.remove(&from);
-        if !usable || !plausible {
+        if !usable || (!plausible && !within_schedule) {
             trace(&format!(
-                "ignores an offer of height {height} from session {from} (usable {usable}, plausible {plausible})"
+                "ignores an offer of height {height} from session {from} (usable {usable}, plausible {plausible}, \
+                 within the schedule {within_schedule})"
             ));
+            if usable && s.offer_logged.is_none_or(|t| t.elapsed().as_secs() >= OFFER_LOG_SECS) {
+                s.offer_logged = Some(Instant::now());
+                eprintln!(
+                    "nb-node: ledger sync: ignored a sync point offer at height {height}: beyond what the time \
+                     schedule allows (at most {})",
+                    self.schedule_cap()
+                );
+            }
             return true;
         }
         if let Some(t) = s.target.as_mut() {
@@ -407,7 +492,10 @@ impl Node {
             g.len()
         };
         let anchored = self.network.assume_valid == Some((height, id));
-        if groups < self.network.sync_min_sources.max(1) && !anchored {
+        // Past the node's own spacing, only an offer that independent full nodes agree on (at least two groups).
+        let needed =
+            if plausible { self.network.sync_min_sources.max(1) } else { self.network.sync_min_sources.max(2) };
+        if groups < needed && !anchored {
             trace(&format!("offer of height {height} from session {from}: {groups} network group(s) so far"));
             return true;
         }
@@ -415,6 +503,15 @@ impl Node {
         s.offers.clear();
         let sources: Vec<u64> = offer.sources.iter().map(|(sid, _)| *sid).collect();
         trace(&format!("takes sync point {height} ({n} pieces) from sessions {sources:?} at height {own}"));
+        eprintln!(
+            "nb-node: ledger sync: takes the sync point at height {height} from {} network group(s){}",
+            groups,
+            if plausible {
+                ""
+            } else {
+                " (blocks came faster than this node's own spacing: agreed by several sources)"
+            }
+        );
         let now = Instant::now();
         let to_go = height.saturating_sub(own) as u64;
         // Node policy; NB_SYNC_REACH_SECS overrides the base (tests).
@@ -435,6 +532,11 @@ impl Node {
         // A restart replays the blocks up to here without their attempt checks.
         let _ = write_durable(&self.data_dir, SYNCTARGET_FILE, &height.to_le_bytes());
         true
+    }
+
+    /// The height of the installed sync point (0 without one).
+    pub fn sync_point(&self) -> u32 {
+        self.synced_at.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The sync point height, if the node is below one.
@@ -537,10 +639,14 @@ impl Node {
             current
         } else if let Some(prev) = current.prev.clone().filter(|c| matches(c)) {
             prev
+        } else if let Some(r) = self.wsnap_retired.lock().expect("retired offers").iter().find(|c| matches(c)).cloned()
+        {
+            r
         } else {
             trace(&format!("cannot serve a piece of sync point {height}: offers {} now", current.height));
             return None;
         };
+        cache.served.store(crate::node::now(), std::sync::atomic::Ordering::Relaxed);
         let mut out = p.to_vec();
         out.extend_from_slice(cache.pieces.get(piece)?);
         encode_message(self.network.magic, CMD_WSNAPPC, &out).ok()

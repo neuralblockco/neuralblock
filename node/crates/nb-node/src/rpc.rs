@@ -462,6 +462,11 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             let t = crate::node::now();
             map.insert("workheld".to_string(), Value::String(node.behind(t).unwrap_or_default()));
             map.insert("initialsync".to_string(), Value::Bool(node.initial_sync(t).is_some()));
+            // Ledger nodes: blocks connected without their checks while waiting for the weights at a sync point (the tip is
+            // unchecked until they are installed), the pending sync point (0: none) and the installed one.
+            map.insert("unchecked".to_string(), Value::Bool(node.tip_state().assumed));
+            map.insert("synctarget".to_string(), Value::Number(node.sync_height().unwrap_or(0) as i64));
+            map.insert("syncpoint".to_string(), Value::Number(node.sync_point() as i64));
             let bits = node.header_at(node.height()).map(|h| h.bits).unwrap_or(net.genesis.header.bits);
             map.insert("bits".to_string(), Value::Number(bits as i64));
             let st = node.tip_state();

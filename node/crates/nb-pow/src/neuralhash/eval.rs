@@ -409,6 +409,39 @@ impl Evaluator for SecondPath {
 /// reference in full, `crate::cpu::engine`), or the C reference itself when no CPU path passed.
 pub struct ReferenceEngine;
 
+/// One CPU batch at a time, process-wide. Each batch holds model-sized buffers (the attempt's gradients and a sum), and
+/// when a remote or device evaluator stops answering every waiting call falls back here at once: run side by side they
+/// took a node from 6 GB to its memory limit within a minute (a testnet node, 20 calls), with no gain on a few cores.
+static CPU_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Batches running on the CPU engine now, and the most seen at once (tests).
+static CPU_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CPU_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds the CPU gate for one batch.
+struct CpuTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl CpuTurn {
+    fn take() -> CpuTurn {
+        use std::sync::atomic::Ordering;
+        let g = CPU_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = CPU_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        CPU_PEAK.fetch_max(now, Ordering::SeqCst);
+        CpuTurn(g)
+    }
+}
+
+impl Drop for CpuTurn {
+    fn drop(&mut self) {
+        CPU_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The most CPU-engine batches that ran at once in this process (1 with the gate).
+pub fn cpu_peak() -> usize {
+    CPU_PEAK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 impl ReferenceEngine {
     fn attempt(state: &State, it: &Item, bind: Bind) -> super::Attempt {
         state.attempt_bound_fast(&it.dataset, &it.key, it.lane, bind.level, bind.sum)
@@ -423,6 +456,7 @@ impl Evaluator for ReferenceEngine {
         items: &[Item],
         bind: Bind,
     ) -> Result<Vec<Outcome>, EvalError> {
+        let _turn = CpuTurn::take();
         Ok(items
             .iter()
             .map(|it| {
@@ -441,6 +475,7 @@ impl Evaluator for ReferenceEngine {
         bind: Bind,
         sum: &mut GradSum,
     ) -> Result<Vec<Outcome>, EvalError> {
+        let _turn = CpuTurn::take();
         let mut part = GradSum::new(state.profile());
         let mut out = Vec::with_capacity(items.len());
         for it in items {
@@ -553,6 +588,47 @@ mod tests {
 
     fn items(ds: &Arc<Dataset>, lane: usize, n: u8) -> Vec<Item> {
         (0..n).map(|i| Item { key: *blake3::hash(&[lane as u8, i, 7]).as_bytes(), lane, dataset: ds.clone() }).collect()
+    }
+
+    // Risk: when the remote verifiers stop answering, every waiting call falls back to the CPU engine at once. Eight
+    // threads calling it together run one batch at a time (memory bounded to one batch), and every call still gets
+    // exactly the result it gets alone.
+    #[test]
+    fn cpu_engine_batches_run_one_at_a_time() {
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let st = Arc::new(st);
+        let alone: Vec<Vec<Outcome>> = (0..8u8)
+            .map(|i| {
+                ReferenceEngine
+                    .tickets(&st, &wid, &items(&ds, (i % 2) as usize, 2), Bind { level: 0, sum: &empty })
+                    .unwrap()
+            })
+            .collect();
+        let together: Vec<Vec<Outcome>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let (st, ds, empty, profile) = (&st, &ds, &empty, &profile);
+                    sc.spawn(move || {
+                        let mut sum = GradSum::new(profile);
+                        ReferenceEngine
+                            .add_to_sum(
+                                st,
+                                &wid,
+                                &items(ds, (i % 2) as usize, 2),
+                                1,
+                                Bind { level: 0, sum: empty },
+                                &mut sum,
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(together, alone, "the same results side by side");
+        assert_eq!(cpu_peak(), 1, "never two CPU batches at once");
     }
 
     // the node rules, the exactness rules: a resident sum that held attempts of both lanes, reconciled with a list of

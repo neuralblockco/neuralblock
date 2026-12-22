@@ -3,30 +3,22 @@
 //! long passed has its miners build a branch of their own: blocks the network never takes, and past the reorg limit a
 //! branch the node itself can never leave. Local policy only: no rule here affects consensus.
 //!
-//! The initial sync: the node is in it from start-up until all of these hold, then leaves it for good (latched, checked
-//! at every new tip), as Bitcoin Core's `IsInitialBlockDownload`:
+//! The initial sync is Bitcoin Core's `IsInitialBlockDownload`: the node is in it from start-up until both of these
+//! hold, then leaves it for good (latched, checked at every new tip, as `UpdateIBDStatus`):
 //! - its tip is recent: not older than the maximum tip age (Bitcoin Core's and btcd's 24 hours, `-maxtipage`);
-//! - it has passed the release's last checkpoint (btcd: not current below the latest checkpoint);
-//! - it has a peer that completed the handshake, so it knows a height to sync to, and `SYNC_SETTLE_SECS` have passed
-//!   since the first one did, so its other peers have answered too: before they answer, a node that restarted behind
-//!   would otherwise see no peer ahead, or only a lagging one, and leave at once (btcd: no sync peer, so probably
-//!   current);
-//! - it has reached the sync height: at most one block (in flight) below the height a majority of its peers at or above
-//!   its own height show (peers below it are syncing themselves and say nothing about whether it is behind).
-//!   Its own height counts only blocks it checked in full, every listed share replayed. btcd is not current below its
-//!   sync peer's height; Bitcoin Core 0.10-0.13 stayed in its initial download while more than 144 blocks below
-//!   its best header. The margin is one block because checking a block takes seconds to minutes here, and on a young
-//!   chain every block is recent. Peer heights are claims (headers are not work-checked at relay), so a majority of
-//!   peers is needed: one peer showing more than the rest can neither hold a node nor lead it.
+//! - it has passed the release's last checkpoint (in place of Bitcoin Core's minimum chain work; btcd: not current
+//!   below the latest checkpoint).
 //!
-//! Once left, peer heights no longer count: a node that has caught up keeps giving work whatever its peers show, and
-//! only the reorg rules decide between branches. A node that cannot reach the sync height (its peers show a branch it
-//! does not follow) stays in it and says why in `getinfo`; `--mine-while-behind` releases it. On mainnet a node with no
-//! connection gives no work either (Bitcoin Core's and btcd's "not connected").
+//! Peer heights play no part, as in Bitcoin Core: they are claims a peer makes in its `version` message, and counting
+//! them let peers announcing heights the node could not reach hold it without work for as long as they stayed
+//! connected. A node a few blocks behind with a recent tip gives work at once, as Bitcoin Core does; it catches up while
+//! its miners work, and the reorg rules decide between branches. On mainnet a node with no connection gives no work
+//! either (Bitcoin Core's and btcd's "not connected").
 //!
 //! Bitcoin Core skips these checks on every test chain; here only regtest skips them (tests drive single nodes, and
 //! library use leaves the gate off), while testnet keeps them: it rehearses mainnet. Unlike some implementations, a
 //! node at height 0 is not exempt: the genesis block's time is the launch time, so a launch passes the tip-age rule.
+//! `--mine-while-behind` turns the gate off.
 
 use std::sync::atomic::Ordering;
 
@@ -35,19 +27,10 @@ use super::Node;
 /// Seconds: a tip older than this means the node is still in its initial sync (Bitcoin Core's `DEFAULT_MAX_TIP_AGE`).
 pub const MAX_TIP_AGE: u64 = 24 * 3600;
 
-/// Seconds after the first peer's handshake before the node may leave its initial sync: its other peers (the seeds and
-/// nodes it dialled at start) answer meanwhile.
-pub const SYNC_SETTLE_SECS: u64 = 30;
-
 impl Node {
     /// Turns the gate on or off (`--mine-while-behind` turns it off).
     pub fn set_catchup_gate(&self, on: bool) {
         self.catchup_gate.store(on, Ordering::Relaxed);
-    }
-
-    /// How long the node waits for its other peers after the first handshake (`SYNC_SETTLE_SECS` by default; tests).
-    pub fn set_sync_settle(&self, wait: std::time::Duration) {
-        self.sync_settle_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// The maximum tip age in seconds (`--max-tip-age`, Bitcoin Core's `-maxtipage`; `MAX_TIP_AGE` by default).
@@ -56,7 +39,7 @@ impl Node {
     }
 
     /// Why the node is still in its initial sync at Unix time `now`, or `None` once it has left it. It leaves it for
-    /// good (latched) the first time the tip is recent, the last checkpoint is passed and the sync height is reached.
+    /// good (latched) the first time the tip is recent and the last checkpoint is passed.
     pub fn initial_sync(&self, now: u64) -> Option<String> {
         if self.caught_up.load(Ordering::Relaxed) {
             return None;
@@ -72,19 +55,6 @@ impl Node {
         let checkpoint = self.last_checkpoint();
         if height < checkpoint {
             return Some(format!("height {height} is below the last checkpoint ({checkpoint})"));
-        }
-        if self.peers.handshaken() == 0 {
-            return Some(format!("height {height}, waiting for a peer to show its height"));
-        }
-        let first =
-            *self.first_peer_at.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now);
-        let target = self.peers.sync_height(height);
-        if target > height.saturating_add(1) {
-            return Some(format!("height {height}, while most peers show {target}"));
-        }
-        let settle = std::time::Duration::from_millis(self.sync_settle_ms.load(Ordering::Relaxed));
-        if first.elapsed() < settle {
-            return Some(format!("height {height}, waiting {} s for the other peers to answer", settle.as_secs()));
         }
         self.caught_up.store(true, Ordering::Relaxed);
         eprintln!("nb-node: leaving the initial sync at height {height} (latched)");

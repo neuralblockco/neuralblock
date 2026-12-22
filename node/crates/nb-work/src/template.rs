@@ -431,7 +431,9 @@ impl Work {
             expiry: now.saturating_add(300),
             weights_id: tip.weights_id,
             dataset_id: dataset.id(),
-            bind_root: tip.bsum.root(),
+            // The root kept with the state since the block connected (`BindRef::of`), not `tip.bsum.root()`: that hashes
+            // every chunk of the bound sum, seconds at S6, and this runs under the node lock for every job.
+            bind_root: tip.bind.root,
         };
         let mut txs = vec![zeros];
         txs.extend(chosen);

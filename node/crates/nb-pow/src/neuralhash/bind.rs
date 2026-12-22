@@ -57,6 +57,9 @@ unsafe extern "C" {
 /// sum (before the chain's first step).
 pub struct BoundSum {
     raw: Box<NhBsum>,
+    /// `bind_root`, computed once: the sum never changes after construction, and the root hashes every chunk (seconds
+    /// at S6; it was computed again for every job, under the node lock).
+    root: std::sync::OnceLock<[u8; 32]>,
 }
 
 // SAFETY: the sum owns its chunk array; it is read-only after construction.
@@ -80,14 +83,14 @@ impl Clone for BoundSum {
             // SAFETY: `self.raw` is a valid sum; `raw` is zeroed and receives a fresh copy.
             unsafe { nh_bsum_copy(&mut *raw, &*self.raw) };
         }
-        BoundSum { raw }
+        BoundSum { raw, root: self.root.clone() }
     }
 }
 
 impl BoundSum {
     /// The empty sum: `W` is 32 zero bytes and the masks are unchanged.
     pub fn empty() -> BoundSum {
-        BoundSum { raw: zeroed_box() }
+        BoundSum { raw: zeroed_box(), root: std::sync::OnceLock::new() }
     }
 
     /// `Σ*` of a step's gradient sum: its trunk tensors' entries, which must each fit an i32 (they do for at most
@@ -109,7 +112,7 @@ impl BoundSum {
         let mut raw: Box<NhBsum> = zeroed_box();
         // SAFETY: `entries` holds every trunk entry of the profile in order; `raw` is zeroed and filled by the call.
         unsafe { nh_bsum_from_entries(&mut *raw, &*profile.raw, entries.as_ptr(), std::ptr::null()) };
-        BoundSum { raw }
+        BoundSum { raw, root: std::sync::OnceLock::new() }
     }
 
     /// The chunk entries, `leaves() * BIND_CHUNK` of them (a checkpoint writes them).
@@ -134,7 +137,7 @@ impl BoundSum {
             // SAFETY: the array was just allocated with `entries.len()` entries.
             unsafe { std::slice::from_raw_parts_mut(raw.chunk, entries.len()) }.copy_from_slice(entries);
         }
-        Ok(BoundSum { raw })
+        Ok(BoundSum { raw, root: std::sync::OnceLock::new() })
     }
 
     /// Chunks of the sum (0 for the empty sum).
@@ -144,10 +147,12 @@ impl BoundSum {
 
     /// `bind_root`: 32 zero bytes for the empty sum.
     pub fn root(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        // SAFETY: a valid (possibly empty) sum and a 32-byte output.
-        unsafe { nh_bind_root(&*self.raw, out.as_mut_ptr()) };
-        out
+        *self.root.get_or_init(|| {
+            let mut out = [0u8; 32];
+            // SAFETY: a valid (possibly empty) sum and a 32-byte output.
+            unsafe { nh_bind_root(&*self.raw, out.as_mut_ptr()) };
+            out
+        })
     }
 
     /// `cbytes(c)`: the 16,384 bytes of chunk `c`.

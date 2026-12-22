@@ -532,6 +532,7 @@ dependencies = [
  "nb-difficulty",
  "nb-pow",
  "nb-tx",
+ "zstd",
 ]
 
 [[package]]
@@ -610,6 +611,8 @@ dependencies = [
  "nb-pow",
  "nb-store",
  "nb-work",
+ "sha2",
+ "ureq",
 ]
 
 [[package]]

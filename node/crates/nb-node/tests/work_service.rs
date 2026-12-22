@@ -188,6 +188,47 @@ fn a_miners_own_submit_leaves_it_with_a_fresh_job() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// Every submission gets an answer, a malformed one included (code 1): a client matches the answers to its submissions
+// in order, and one left unanswered would shift every later answer onto the wrong submission.
+#[test]
+fn a_malformed_submission_is_answered_and_the_next_answer_still_matches() {
+    let dir = temp_dir("work-bad-submit");
+    let node = open(&dir);
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+    let mut miner = TcpStream::connect(work.addr).expect("miner dials the work service");
+    miner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = Vec::new();
+    let first = read_job(&mut miner, &mut buf);
+    // A flood of submit frames that are not submissions (every length from 0 to 24 bytes: a submission is at least 25): each is
+    // answered, in order, and the session stays open.
+    for len in 0..25usize {
+        let junk: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+        miner.write_all(&nb_work::frames::frame(nb_work::frames::MSG_SUBMIT, &junk)).expect("bad submit");
+    }
+    for len in 0..25 {
+        let bad = read_result(&mut miner, &mut buf);
+        assert_eq!((bad.accepted, bad.code), (false, 1), "malformed submission of {len} bytes answered");
+    }
+    // The next, valid submission gets its own answer (after the new job, as always).
+    let submit = Submit {
+        id: first.id,
+        extranonce: vec![0xAB; first.extranonce_size as usize],
+        time: first.time_start,
+        nonce: 7,
+    };
+    miner.write_all(&submit.encode()).expect("submit");
+    let _job = read_job(&mut miner, &mut buf);
+    let good = read_result(&mut miner, &mut buf);
+    assert!(good.accepted, "the valid submission's own answer");
+    drop(work);
+    drop(miner);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // With no new block, the miner gets a fresh job on the same tip once JOB_REFRESH_SECS have passed.
 #[test]
 fn a_miner_gets_a_fresh_job_when_no_block_arrives() {
