@@ -228,10 +228,17 @@ fn a_sync_point_past_the_own_spacing_needs_two_groups_and_the_schedule() {
         p[..4].copy_from_slice(&(h as u32).to_le_bytes());
         p
     };
-    let l = ledger_of(&dl, quorum_network());
+    // A chain whose genesis is a day old and whose tip is the genesis block: the node's own spacing allows about
+    // 2 · 144 + 12 blocks, the schedule cap 144 + 480 (as a ledger node whose tip is recent while blocks came fast).
+    let recent = |mut n: NetworkParams| {
+        n.chain.genesis_time = nb_node::node::now() - 86_400;
+        n.genesis = nb_chain::demo::genesis(&n.chain, b"recent genesis");
+        n
+    };
+    let l = ledger_of(&dl, recent(quorum_network()));
     let own = l.plausible_sync_height();
     let cap = l.schedule_cap();
-    assert!(cap > own + 100, "the test network's schedule allows more than the node's own spacing ({own}, {cap})");
+    assert!(cap > own + 100, "the schedule allows more than the node's own spacing ({own}, {cap})");
     let fast = own + 50;
     // A lone peer past the own spacing: recorded, not taken.
     for peer in 1..=4 {
@@ -245,7 +252,7 @@ fn a_sync_point_past_the_own_spacing_needs_two_groups_and_the_schedule() {
     drop(l);
     // Past the schedule cap: refused, whatever the agreement.
     let dl2 = temp_dir("es-sched-l2");
-    let l2 = ledger_of(&dl2, quorum_network());
+    let l2 = ledger_of(&dl2, recent(quorum_network()));
     let far = l2.schedule_cap() + 10;
     for peer in 1..=3 {
         assert!(l2.sync_request(peer, 100, false).is_some());
