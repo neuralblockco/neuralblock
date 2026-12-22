@@ -10,7 +10,7 @@
 //!
 //! Memory: a model state is large (about 1.2 GB at S6), so only the states of the tip and its parent are kept, plus
 //! checkpoints at the last two heights divisible by `CHECKPOINT_EVERY`, each with its parent's state. A
-//! reorganisation (at most `MAX_REORG` blocks) or a disconnect replays from the newest checkpoint at or below the new
+//! reorganisation (at most `MAX_DEEP_REORG` blocks) or a disconnect replays from the newest checkpoint at or below the new
 //! tip (two cover any 12-block reorganisation), or from the genesis state.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,14 +20,15 @@ use nb_block::{Header, Target};
 
 use crate::block::{Block, MAX_BLOCK_BYTES, ShareRecord};
 use crate::model::{BlockState, ProofError};
-use crate::params::{COINBASE_MATURITY, ChainParams, MAX_REORG, MTP_WINDOW, share_target, subsidy, treasury};
+use crate::params::{COINBASE_MATURITY, ChainParams, MAX_DEEP_REORG, MTP_WINDOW, share_target, subsidy, treasury};
 use crate::tx::{MAX_INPUTS, MAX_OUTPUTS, MAX_TX_BYTES, TxOut};
 use crate::work::Work;
 
 /// A block removed by a reorganisation: its id.
 pub type RemovedBlock = [u8; 32];
 
-/// Checkpoints kept.
+/// Checkpoints kept in memory; older ones go to files in the checkpoint directory when one is set
+/// (`set_checkpoint_dir`), back to `MAX_DEEP_REORG + checkpoint_every` blocks below the tip.
 const CHECKPOINTS_KEPT: usize = 2;
 
 /// The states of a block and of its parent (`ChainState::states_at_plan`): kept, or to be replayed.
@@ -130,7 +131,7 @@ impl std::fmt::Display for ChainError {
             ChainError::Witness { index, why } => write!(f, "input {index}: {why}"),
             ChainError::BadCoinbase(why) => write!(f, "bad coinbase: {why}"),
             ChainError::RewardTooHigh => write!(f, "coinbase pays more than the subsidy and fees"),
-            ChainError::ReorgTooDeep => write!(f, "reorganisation deeper than 12 blocks"),
+            ChainError::ReorgTooDeep => write!(f, "reorganisation deeper than 36 blocks"),
             ChainError::Conservation => write!(f, "conservation invariant violated"),
             ChainError::Genesis(why) => write!(f, "genesis: {why}"),
             ChainError::Proof(e) => write!(f, "proof: {e}"),
@@ -174,7 +175,7 @@ impl std::error::Error for HeaderError {}
 
 mod coins;
 mod snapshot;
-pub use snapshot::Snapshot;
+pub use snapshot::{Snapshot, read_checkpoint, write_checkpoint};
 
 /// What a disconnect needs to undo one connected block. The block itself is kept in `ChainState::blocks`.
 #[derive(Clone, Debug)]
@@ -202,6 +203,9 @@ pub struct ChainState {
     /// Checkpoints at the last heights divisible by `checkpoint_every`, oldest first: the height, its state and its
     /// parent's state (the grandparent of the first replayed block).
     checkpoints: VecDeque<(u32, Arc<BlockState>, Arc<BlockState>)>,
+    /// Where checkpoints older than the in-memory ones are written (local storage; `None`: not kept, so a fork point
+    /// below the in-memory checkpoints is rebuilt from the genesis state).
+    checkpoint_dir: Option<std::path::PathBuf>,
     utxos: coins::Coins,
     unspent_total: u128,
     coinbase_total: u128,
@@ -236,6 +240,7 @@ impl ChainState {
             works: vec![Work::ZERO],
             states: VecDeque::from([st.clone()]),
             checkpoints: VecDeque::from([(0, st.clone(), st)]),
+            checkpoint_dir: None,
             utxos: coins::Coins::default(),
             unspent_total: 0,
             coinbase_total: 0,
@@ -346,8 +351,9 @@ impl ChainState {
         if let (Some(s), Some(p)) = (self.state_at(height), self.state_at(height.saturating_sub(1))) {
             return Ok(StatesAt::Kept(s, p));
         }
-        let (h0, p, pp) = match self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height) {
-            Some((h, s, sp)) => (*h, s.clone(), sp.clone()),
+        let found = self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height).cloned();
+        let (h0, p, pp) = match found.or_else(|| self.checkpoint_from_disk(height)) {
+            Some((h, s, sp)) => (h, s, sp),
             None => {
                 let g = Arc::new(self.params.genesis_state(&self.blocks[0].header));
                 (0, g.clone(), g)
@@ -714,8 +720,8 @@ impl ChainState {
             coinbase_out,
             fees,
         });
-        // Only the last MAX_REORG blocks can be disconnected.
-        if self.undos.len() > MAX_REORG as usize + 1 {
+        // Only the last MAX_DEEP_REORG blocks can be disconnected (the consensus rules, reorg cap).
+        if self.undos.len() > MAX_DEEP_REORG as usize + 1 {
             self.undos.remove(0);
         }
         self.blocks.push(block.clone());
@@ -731,7 +737,9 @@ impl ChainState {
             let parent = self.tip_state_before_push();
             self.checkpoints.push_back((height, st.clone(), parent));
             while self.checkpoints.len() > CHECKPOINTS_KEPT {
-                self.checkpoints.pop_front();
+                if let Some((h, s, sp)) = self.checkpoints.pop_front() {
+                    self.spill_checkpoint(h, s, sp, height);
+                }
             }
         }
         self.states.push_back(st);
@@ -744,7 +752,7 @@ impl ChainState {
         self.states.back().expect("the parent state is kept").clone()
     }
 
-    /// Disconnects the blocks above `height` (at most `MAX_REORG + 1`, the undo data kept) and rebuilds the kept states
+    /// Disconnects the blocks above `height` (at most `MAX_DEEP_REORG + 1`, the undo data kept) and rebuilds the kept states
     /// once, from the newest checkpoint at or below `height` when they are not kept (`invalidateblock` with no other
     /// branch to switch to). Returns the removed ids, tip first. Fails before changing anything when it is too deep.
     pub fn rewind_to(&mut self, height: u32) -> Result<Vec<RemovedBlock>, ChainError> {
@@ -808,8 +816,9 @@ impl ChainState {
         if self.states.len() >= 2.min(height as usize + 1) {
             return Ok(());
         }
-        let (h0, mut p, mut pp) = match self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height) {
-            Some((h, s, sp)) => (*h, s.clone(), sp.clone()),
+        let found = self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height).cloned();
+        let (h0, mut p, mut pp) = match found.or_else(|| self.checkpoint_from_disk(height)) {
+            Some((h, s, sp)) => (h, s, sp),
             None => {
                 let g = Arc::new(self.params.genesis_state(&self.blocks[0].header));
                 (0, g.clone(), g)
@@ -833,7 +842,7 @@ impl ChainState {
     }
 
     /// Replaces the blocks above `ancestor_height` by `branch`. The first branch block must name the ancestor as its
-    /// parent; at most `MAX_REORG` blocks may be removed. The branch blocks get the full `connect_block` checks,
+    /// parent; at most `MAX_DEEP_REORG` blocks may be removed (the caller decides by `params::reorg_allowed`). The branch blocks get the full `connect_block` checks,
     /// except the header rules. The caller decides by cumulative work whether to reorganise. When a branch block is
     /// invalid the former best chain is reconnected and the error returned. On success returns the removed blocks'
     /// ids, tip first.
@@ -867,7 +876,8 @@ impl ChainState {
         if ancestor_height >= self.height() {
             return Err(none(ChainError::BadBody("ancestor is not below the tip")));
         }
-        if self.height() - ancestor_height > MAX_REORG {
+        // The node decides by work (`params::reorg_allowed`); the undo data reaches `MAX_DEEP_REORG` blocks.
+        if self.height() - ancestor_height > MAX_DEEP_REORG {
             return Err(none(ChainError::ReorgTooDeep));
         }
         if branch.is_empty() {

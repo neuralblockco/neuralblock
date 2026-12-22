@@ -191,7 +191,8 @@ fn wait_state_file(dir: &Path, height: u32) {
     }
 }
 
-// A branch with more work that leaves the chain more than `MAX_REORG` (12) blocks back stays a side branch while the
+// A branch with more work, but less than twice the work, that leaves the chain more than `MAX_REORG` (12) blocks back
+// (17 blocks against 15: the reorg cap) stays a side branch while the
 // node runs, and the node opens on the same chain when the index is rebuilt with the state file (of block 12).
 #[test]
 fn a_rebuilt_index_keeps_the_chain_of_the_state_file_against_a_deep_branch() {

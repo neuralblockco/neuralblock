@@ -226,6 +226,30 @@ fn header_rules() {
 
 // A 12-block reorganisation replays from a checkpoint and lands on exactly the state of a node that only ever saw
 // the new branch; 13 blocks are refused; a failing branch restores the old chain.
+// Deep-history checkpoint files: a pair written and read back gives the same states; a file of another chain, a
+// flipped byte anywhere and a truncated file are refused (the node then replays from further down).
+#[test]
+fn checkpoint_files_round_trip_and_refuse_damage() {
+    use crate::state::{read_checkpoint, write_checkpoint};
+    let mut main = state(false);
+    grow_chain(&mut main, 13, 2);
+    let h = main.height();
+    let (st, sp) = (main.tip_state(), main.state_at(h - 1).unwrap());
+    let mut bytes = Vec::new();
+    write_checkpoint(&mut bytes, &main.chain_id, h, &main.tip_id(), &st, &sp).unwrap();
+    let (h2, id, st2, sp2) = read_checkpoint(&mut &bytes[..], &main.params, &main.chain_id).unwrap();
+    assert_eq!((h2, id), (h, main.tip_id()));
+    assert_eq!((st2.model_root, st2.next_root, st2.weights_id), (st.model_root, st.next_root, st.weights_id));
+    assert_eq!((sp2.model_root, sp2.next_root), (sp.model_root, sp.next_root));
+    assert!(read_checkpoint(&mut &bytes[..], &main.params, &[9; 32]).is_err(), "another chain's file");
+    for at in [8, 40, bytes.len() / 3, bytes.len() / 2, bytes.len() - 40, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[at] ^= 0x40;
+        assert!(read_checkpoint(&mut &bad[..], &main.params, &main.chain_id).is_err(), "flipped byte at {at}");
+    }
+    assert!(read_checkpoint(&mut &bytes[..bytes.len() - 1], &main.params, &main.chain_id).is_err(), "truncated");
+}
+
 #[test]
 fn reorg_replays_from_checkpoints() {
     let mut main = state(false);

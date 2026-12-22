@@ -9,8 +9,8 @@
 //!   the tip's model when none is cached and then every `EVAL_EVERY` blocks;
 //! - `--gpu N` (builds with the `cuda` feature): replay listed shares on CUDA device N (self-tested at start; the C
 //!   reference stays the fallback);
-//! - `--remote-replay`: no GPU; replays go to a remote replay service (such as a pool's miners) over a work session
-//!   (`crate::remote`).
+//! - `--remote-replay`: no GPU; replays go to remote verifiers over a work session (`crate::remote`); calls they
+//!   cannot answer are checked on the CPU reference engine unless `--no-cpu-fallback`.
 //!
 //! Differences from the model-access rules, for now: the answer comes from the tip's raw state (no checkpoint averaging,
 //! so `height` must be the tip's); the lane is the one asked for, or lane 0 (the router is not built yet); JSON
@@ -47,8 +47,10 @@ pub struct AccessConfig {
     pub eval_suite: Option<PathBuf>,
     /// CUDA device for the replay of listed shares.
     pub gpu: Option<usize>,
-    /// Replays sent to the pool's miners (`crate::remote`): they are this node's GPU (excludes `gpu`).
+    /// Replays sent to remote verifiers (`crate::remote`): they are this node's GPU (excludes `gpu`).
     pub remote_replay: bool,
+    /// `--no-cpu-fallback`: calls the remote verifiers cannot answer wait for them instead of running on the CPU.
+    pub no_cpu_fallback: bool,
 }
 
 /// Takes the model-access options out of `args`; returns the other arguments and the options.
@@ -72,6 +74,16 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
                 i += 1;
                 continue;
             }
+            "--no-cpu-fallback" => {
+                cfg.no_cpu_fallback = true;
+                i += 1;
+                continue;
+            }
+            "--cpu-fallback" => {
+                cfg.no_cpu_fallback = false;
+                i += 1;
+                continue;
+            }
             _ => {
                 rest.push(args[i].clone());
                 i += 1;
@@ -83,16 +95,29 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
     Ok((rest, cfg))
 }
 
+/// The remote replay backend with the CPU fallback of `cfg` (on unless `--no-cpu-fallback`).
+fn remote_backend(cfg: &AccessConfig) -> Arc<dyn nb_pow::neuralhash::eval::Evaluator> {
+    let r = crate::remote::remote();
+    r.set_stall(cfg.no_cpu_fallback);
+    if cfg.no_cpu_fallback {
+        eprintln!("replay of listed shares by remote verifiers (--remote-replay); no CPU fallback: waits for them");
+    } else {
+        eprintln!(
+            "replay of listed shares by remote verifiers (--remote-replay); CPU fallback when they cannot answer"
+        );
+    }
+    r
+}
+
 /// The replay backend of `cfg`: the self-tested CUDA device of `--gpu`, or `None` (the C reference).
 #[cfg(feature = "cuda")]
 pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash::eval::Evaluator>>, String> {
     if cfg.remote_replay {
-        // The pool's miners are this node's GPU: a node has either its own GPU or the pool's miners, never both.
+        // Remote verifiers are this node's GPU: a node has either its own GPU or remote verifiers, never both.
         if cfg.gpu.is_some() {
-            return Err("--remote-replay and --gpu exclude each other: the pool's miners are this node's GPU".into());
+            return Err("--remote-replay and --gpu exclude each other: the remote verifiers are this node's GPU".into());
         }
-        eprintln!("replay of listed shares by the pool's miners (--remote-replay; never on the C reference)");
-        return Ok(Some(crate::remote::remote()));
+        return Ok(Some(remote_backend(cfg)));
     }
     let Some(index) = cfg.gpu else { return Ok(None) };
     let device =
@@ -106,8 +131,7 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
 #[cfg(not(feature = "cuda"))]
 pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash::eval::Evaluator>>, String> {
     if cfg.remote_replay {
-        eprintln!("replay of listed shares by the pool's verifiers (--remote-replay)");
-        return Ok(Some(crate::remote::remote()));
+        return Ok(Some(remote_backend(cfg)));
     }
     match cfg.gpu {
         Some(_) => Err("--gpu needs a node built with the cuda feature".into()),

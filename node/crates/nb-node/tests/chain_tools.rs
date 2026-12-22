@@ -71,19 +71,19 @@ fn invalidate_without_a_branch_cuts_the_chain_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// At most MAX_REORG (12) blocks can be disconnected: a block 14 deep is refused and not marked; 12 deep works.
+// At most MAX_DEEP_REORG (36) blocks can be disconnected: a block 40 deep is refused and not marked; 36 deep works.
 #[test]
 fn invalidate_respects_the_reorg_limit() {
     let dir = temp_dir("tools-depth");
-    let main = Builder::new().blocks(14, 600);
+    let main = Builder::new().blocks(40, 600);
     let node = open(&dir);
     accept_all(&node, &main);
     let err = node.invalidate_block(main[0].id()).unwrap_err();
-    assert!(err.contains("at most 12"), "{err}");
-    assert_eq!(node.height(), 14);
+    assert!(err.contains("at most 36"), "{err}");
+    assert_eq!(node.height(), 40);
     assert!(node.chain_tips().iter().all(|t| t.status != "invalid"), "nothing was marked");
-    assert_eq!(node.invalidate_block(main[2].id()), Ok(Invalidated::CutTo(2)));
-    assert_eq!(node.height(), 2);
+    assert_eq!(node.invalidate_block(main[4].id()), Ok(Invalidated::CutTo(4)));
+    assert_eq!(node.height(), 4);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

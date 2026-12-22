@@ -3,7 +3,7 @@
 //! instead of replaying the chain from genesis.
 //!
 //! The file holds what the blocks alone do not give at once: the cumulative work per height, the unspent outputs, the
-//! three sums, the undo records of the last `MAX_REORG` blocks, and the checkpoint pairs (full models with momentum,
+//! three sums, the undo records of the last `MAX_DEEP_REORG` blocks, and the checkpoint pairs (full models with momentum,
 //! `res_e` and `u_last`).
 //! It is written only when the tip is a checkpoint height, so the newest pair is the tip and its parent. It names the
 //! chain and the tip it belongs to and ends with a BLAKE3 hash of everything before it; it is streamed (a state at S6
@@ -320,6 +320,79 @@ fn get_state<R: Read>(r: &mut HashReader<R>, params: &ChainParams) -> Result<Blo
 }
 
 impl ChainState {
+    /// Keeps checkpoints older than the in-memory ones as files in `dir` (the node rules, deep-history checkpoints).
+    pub fn set_checkpoint_dir(&mut self, dir: std::path::PathBuf) {
+        self.checkpoint_dir = Some(dir);
+    }
+
+    /// Writes an evicted checkpoint pair to `<dir>/<height>.ckpt` on a thread of its own (a state is up to GB: never
+    /// under the node's lock), then removes files below `tip - (MAX_DEEP_REORG + checkpoint_every)`, which no allowed
+    /// reorganisation can need. Errors are only logged: a missing file means a deeper rebuild, never a wrong state.
+    pub(super) fn spill_checkpoint(&self, height: u32, st: Arc<BlockState>, sp: Arc<BlockState>, tip: u32) {
+        let Some(dir) = self.checkpoint_dir.clone() else {
+            return;
+        };
+        if height == 0 {
+            return;
+        }
+        let (chain_id, id) = (self.chain_id, self.id_at(height));
+        let keep_from = tip.saturating_sub(crate::params::MAX_DEEP_REORG + self.params.checkpoint_every);
+        std::thread::spawn(move || {
+            let write = || -> Result<(), String> {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let tmp = dir.join(format!("{height}.ckpt.tmp"));
+                let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+                write_checkpoint(&mut f, &chain_id, height, &id, &st, &sp)?;
+                let f = f.into_inner().map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, dir.join(format!("{height}.ckpt"))).map_err(|e| e.to_string())
+            };
+            if let Err(e) = write() {
+                eprintln!("nb-chain: checkpoint {height} not written: {e}");
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let h = name.to_str().and_then(|n| n.strip_suffix(".ckpt")).and_then(|n| n.parse::<u32>().ok());
+                    if h.is_some_and(|h| h < keep_from) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        });
+    }
+
+    /// The newest checkpoint file at or below `height` that belongs to this chain (its block id is the best chain's
+    /// at its height; a ledger node also checks its commitments), or `None`.
+    pub(super) fn checkpoint_from_disk(&self, height: u32) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
+        let dir = self.checkpoint_dir.as_ref()?;
+        let mut heights: Vec<u32> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".ckpt")?.parse::<u32>().ok())
+            .filter(|h| *h > 0 && *h <= height)
+            .collect();
+        heights.sort_unstable();
+        for h in heights.into_iter().rev() {
+            let Ok(f) = std::fs::File::open(dir.join(format!("{h}.ckpt"))) else {
+                continue;
+            };
+            let mut input = std::io::BufReader::new(f);
+            match read_checkpoint(&mut input, &self.params, &self.chain_id) {
+                Ok((h2, id, st, sp)) if h2 == h && id == self.id_at(h) => {
+                    if self.params.ledger.is_some()
+                        && check_ledger_checkpoint(&self.params, &self.blocks, h, &st, &sp).is_err()
+                    {
+                        continue;
+                    }
+                    return Some((h, Arc::new(st), Arc::new(sp)));
+                }
+                _ => continue,
+            }
+        }
+        None
+    }
+
     /// Whether the tip is a checkpoint height, the only heights a snapshot is written at.
     pub fn at_checkpoint(&self) -> bool {
         self.height() > 0 && self.height().is_multiple_of(self.params.checkpoint_every)
@@ -387,7 +460,7 @@ impl ChainState {
         }
         let (unspent_total, coinbase_total, fees_total) = (r.u128()?, r.u128()?, r.u128()?);
         let mut undos = Vec::new();
-        for _ in 0..r.count(crate::params::MAX_REORG as u64 + 1)? {
+        for _ in 0..r.count(crate::params::MAX_DEEP_REORG as u64 + 1)? {
             let mut spent = Vec::new();
             for _ in 0..r.count(1 << 20)? {
                 let op = get_outpoint(&mut r)?;
@@ -430,6 +503,7 @@ impl ChainState {
             works,
             states: VecDeque::from([sp, st]),
             checkpoints,
+            checkpoint_dir: None,
             utxos,
             unspent_total,
             coinbase_total,
@@ -497,6 +571,61 @@ pub struct Snapshot {
     totals: [u128; 3],
     undos: Vec<Undo>,
     checkpoints: Vec<(u32, Arc<BlockState>, Arc<BlockState>)>,
+}
+
+/// The first bytes of a checkpoint file (`write_checkpoint`).
+const CKPT_MAGIC: &[u8; 8] = b"NBCKPT01";
+
+/// Writes one checkpoint pair (the state of block `id` at `height` and its parent's state) for chain `chain_id`, ending
+/// with its BLAKE3 digest. Older checkpoints go to such files so a node can rebuild the state of a fork point up to
+/// `MAX_DEEP_REORG` below its tip without holding them in memory (the node rules, deep-history checkpoints). Local
+/// storage only.
+pub fn write_checkpoint<W: Write>(
+    out: &mut W,
+    chain_id: &[u8; 32],
+    height: u32,
+    id: &[u8; 32],
+    st: &BlockState,
+    sp: &BlockState,
+) -> Result<(), String> {
+    let mut w = HashWriter { inner: out, hasher: blake3::Hasher::new() };
+    let io = |e: std::io::Error| format!("checkpoint: {e}");
+    w.put(CKPT_MAGIC).map_err(io)?;
+    w.put(chain_id).map_err(io)?;
+    w.put(&height.to_le_bytes()).map_err(io)?;
+    w.put(id).map_err(io)?;
+    put_state(&mut w, st).map_err(io)?;
+    put_state(&mut w, sp).map_err(io)?;
+    let digest = *w.hasher.finalize().as_bytes();
+    w.inner.write_all(&digest).map_err(io)?;
+    Ok(())
+}
+
+/// Reads a checkpoint file: its height, block id, state and parent state. Fails on another chain, a bad digest or
+/// anything unexpected (the caller then replays from an older checkpoint, which gives the same state).
+pub fn read_checkpoint<R: Read>(
+    input: &mut R,
+    params: &ChainParams,
+    chain_id: &[u8; 32],
+) -> Result<(u32, [u8; 32], BlockState, BlockState), String> {
+    let mut r = HashReader { inner: input, hasher: blake3::Hasher::new() };
+    if &r.arr::<8>()? != CKPT_MAGIC {
+        return Err("checkpoint: bad magic".into());
+    }
+    if &r.arr::<32>()? != chain_id {
+        return Err("checkpoint: another chain".into());
+    }
+    let height = r.u32()?;
+    let id = r.arr::<32>()?;
+    let st = get_state(&mut r, params)?;
+    let sp = get_state(&mut r, params)?;
+    let digest = *r.hasher.finalize().as_bytes();
+    let mut tail = [0u8; 32];
+    r.inner.read_exact(&mut tail).map_err(|e| format!("checkpoint: {e}"))?;
+    if tail != digest {
+        return Err("checkpoint: checksum".into());
+    }
+    Ok((height, id, st, sp))
 }
 
 impl Snapshot {

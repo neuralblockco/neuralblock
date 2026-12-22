@@ -94,6 +94,10 @@ pub(crate) fn open_state(
     let mut replayed =
         ChainState::from_genesis(params.clone(), chain[0].clone()).map_err(|e| NodeError::Connect(e.to_string()))?;
     replayed.verify_pow = replay_pow;
+    // Checkpoints older than the two in memory are kept as files, so a fork up to MAX_DEEP_REORG below the tip can be
+    // rebuilt (the node rules, deep-history checkpoints).
+    let checkpoints = dir.join("checkpoints");
+    replayed.set_checkpoint_dir(checkpoints.clone());
     // The newest state file that fits the chain (the previous one after a reorganisation replaced the newest's block).
     for name in STATE_FILES {
         if let Some(height) = file_height(dir, name)
@@ -101,6 +105,7 @@ pub(crate) fn open_state(
             && let Ok(mut state) = read_file(params, &chain[..=height as usize], dir, name)
         {
             state.verify_pow = replay_pow;
+            state.set_checkpoint_dir(checkpoints.clone());
             // A stored block that does not connect on the state of the file: the file is left aside and the chain
             // replayed, which also tells whether the stored chain itself is at fault.
             if connect_from(&mut state, chain, &install).is_ok() {

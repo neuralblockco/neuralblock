@@ -1,8 +1,10 @@
-//! A pool's full node without a GPU (`--remote-replay`) whose every replay runs on a verifier session, while another
+//! A full node without a GPU (`--remote-replay`) whose every replay runs on a verifier session, while another
 //! session mines. The critical property is exactness: the node's model update is
 //! computed from sums it did not compute itself, so a second node that checks every block with its own replays must
 //! accept the whole chain (one wrong bit in a sum and the first node commits weights the second refuses). Then the
-//! verifier leaves: the node never replays on its C reference, so it waits; a new verifier connects and it goes on.
+//! verifier leaves. With `--no-cpu-fallback` the node waits; a new verifier connects and it goes on. With the CPU
+//! fallback (the default) the node goes on without any verifier, its checks on the CPU reference engine, and the
+//! independent node still accepts every block.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,7 +65,7 @@ fn a_node_whose_replays_run_on_a_verifier_builds_a_chain_an_independent_node_acc
     a.set_miner_lock(demo::MINER_LOCK);
     let work = a.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
 
-    // The verifier: its own session, no mining (the pool's verification session), the C reference with software
+    // The verifier: its own session, no mining (the verification session), the C reference with software
     // running sums.
     let verifier = nb_cpuminer::start_verifying(
         work.addr,
@@ -96,8 +98,9 @@ fn a_node_whose_replays_run_on_a_verifier_builds_a_chain_an_independent_node_acc
         b.height()
     );
 
-    // The verifier leaves: the node waits for the pool instead of replaying on its C reference, so it adds at most the
-    // block whose checks were already answered.
+    // The verifier leaves. Without the CPU fallback the node waits for a verifier, so it adds at most the block whose
+    // checks were already answered.
+    remote.set_stall(true);
     verifier.stop();
     assert!(wait_for(|| !remote.attached(), 30), "the node kept a closed verifier session");
     let h = a.height();
@@ -122,7 +125,21 @@ fn a_node_whose_replays_run_on_a_verifier_builds_a_chain_an_independent_node_acc
     );
     let tip = a.tip_id();
     assert!(wait_for(|| b.has_block(&tip), 300), "the independent node refused blocks made with the new verifier");
+
+    // The CPU fallback (the default): the verifier leaves again and the node goes on, its checks on the CPU, and the
+    // independent node still accepts every block.
+    remote.set_stall(false);
     verifier.stop();
+    assert!(wait_for(|| !remote.attached(), 30), "the node kept a closed verifier session");
+    let (h, fell) = (a.height(), remote.fell_back());
+    assert!(
+        wait_for(|| a.height() >= h + 2, 300),
+        "with the CPU fallback the node did not go on without a verifier (height {} from {h})",
+        a.height()
+    );
+    assert!(remote.fell_back() > fell, "the checks did not go to the CPU fallback");
+    let tip = a.tip_id();
+    assert!(wait_for(|| b.has_block(&tip), 300), "the independent node refused blocks checked on the CPU fallback");
 
     miner.stop();
     drop(work);
