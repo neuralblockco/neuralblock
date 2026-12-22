@@ -369,6 +369,53 @@ fn reported_shares_are_checked_kept_and_listed() {
     assert_eq!(work.records(&[9; 32]).len(), cap);
 }
 
+// A job's bind root is the root kept with the tip's state (no hashing under the node lock): on a chain whose blocks list
+// shares, so the bound sums are not empty, it equals the root computed afresh from the sum's entries, at every tip.
+#[test]
+fn a_jobs_bind_root_is_the_tip_bound_sum_root() {
+    use nb_pow::neuralhash::bind::BoundSum;
+    let mut state = new_state(false);
+    let pool = Mempool::with_limit(1_000);
+    let mut work = Work::new();
+    let mut pending = Vec::new();
+    let mut nonempty = 0;
+    for _ in 0..6 {
+        let shares = state.valid_shares(pending.clone());
+        let (b, extra) = demo::mine(&state, 0, vec![], shares, 600, 3);
+        state.connect_block(&b).unwrap();
+        pending = extra;
+        let st = state.tip_state();
+        let fresh = BoundSum::from_entries(st.bsum.leaves(), st.bsum.entries()).unwrap().root();
+        assert_eq!(st.bind.root, fresh, "the kept root is the bound sum's root");
+        assert_eq!(st.bind.leaves, st.bsum.leaves());
+        let id = work.make_job(&state, &pool, [3; 32], 0, state.tip_time() + 600).unwrap();
+        assert_eq!(work.job(id).unwrap().job.bind_root, fresh, "the job names that root");
+        if st.bsum.leaves() > 0 {
+            nonempty += 1;
+        }
+    }
+    assert!(nonempty >= 2, "the chain had non-empty bound sums ({nonempty})");
+}
+
+// The root of a bound sum is computed once and kept: again, and on a clone, it is the same.
+#[test]
+fn a_bound_sum_keeps_its_root() {
+    use nb_pow::neuralhash::GradSum;
+    use nb_pow::neuralhash::bind::BoundSum;
+    let state = new_state(true);
+    let st = state.tip_state();
+    let ds = state.params.dataset(false, 1, 0, 1);
+    let mut sum = GradSum::new(st.model.profile());
+    sum.add(&st.model.attempt(ds, &[5; 32], 0));
+    let b = BoundSum::of_sum(st.model.profile(), &sum);
+    let first = b.root();
+    assert_ne!(first, [0; 32]);
+    assert_eq!(b.root(), first);
+    assert_eq!(b.clone().root(), first);
+    assert_eq!(BoundSum::from_entries(b.leaves(), b.entries()).unwrap().root(), first);
+    assert_eq!(BoundSum::empty().root(), [0; 32]);
+}
+
 // A transaction pays at least one base unit per byte; the fee of the wallet passes.
 #[test]
 fn mempool_refuses_a_fee_below_the_minimum() {

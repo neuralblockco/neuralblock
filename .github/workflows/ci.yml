@@ -42,7 +42,9 @@ jobs:
         run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
       # The tests of the latest changes first, so a failure there shows in minutes; the whole suite follows.
       - name: Node tests of the latest changes
-        run: cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback
+        run: |
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
       - name: Node tests
         run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
       - name: Node self tests
