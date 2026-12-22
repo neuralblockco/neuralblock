@@ -409,10 +409,13 @@ impl Node {
         {
             let inner = self.lock_inner();
             let h = inner.state.height();
+            // The roots kept with each state (`bind`, `bind_next`, set when the block connected), not `s.root()`:
+            // that hashes every chunk of the sum, seconds at S6, for every state under the node lock, and ledger nodes
+            // ask for sums by root all the time (a testnet pool node held its lock up to 10 s per request).
             for k in 0..=h.min(nb_chain::params::MAX_REORG + 1) {
                 let Some(st) = inner.state.state_at(h - k) else { continue };
-                for s in [&st.bsum, &st.bsum_next] {
-                    if s.leaves() > 0 && s.root() == *root {
+                for (s, kept) in [(&st.bsum, &st.bind), (&st.bsum_next, &st.bind_next)] {
+                    if s.leaves() > 0 && kept.leaves == s.leaves() && kept.root == *root {
                         return Some(s.clone());
                     }
                 }
