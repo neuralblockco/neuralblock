@@ -89,6 +89,9 @@ pub struct PeerInfo {
     /// A block-only session (`version` services bit 1 on either side): blocks and what checking them needs, but no
     /// transactions, shares or addresses (as Bitcoin Core's block-relay-only connections).
     pub block_only: bool,
+    /// The random nonce of the peer's `version`: one per node process, so two sessions with the same nonce are one
+    /// node (an inbound and an outbound connection to the same peer). 0 before its `version`.
+    pub nonce: u64,
 }
 
 /// One connected session. Relays from other threads and the session thread
@@ -175,6 +178,7 @@ impl PeerSet {
                     handshake: false,
                     full: false,
                     block_only: false,
+                    nonce: 0,
                 },
                 writer,
                 started: Instant::now(),
@@ -244,21 +248,23 @@ impl PeerSet {
         self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake).count()
     }
 
-    /// The height to sync to for a node at height `own`: the highest height that more than half of the handshaken
-    /// peers at or above `own` reach (`own` when there are none). Peers below `own` are syncing themselves and say
-    /// nothing about whether the node is behind; one peer showing more than the rest (a claim, or a branch of its own)
-    /// does not move it; with a single such peer it is that peer's height.
+    /// The height to sync to for a node at height `own`: the lowest height that more than half of the distinct
+    /// handshaken peers at or above `own` reach (`own` when there are none), so the node has reached it only when more
+    /// than half of them are within reach. Sessions with the same `version` nonce are one node (an inbound and an
+    /// outbound connection to the same peer), counted once at its highest height. Peers below `own` are syncing
+    /// themselves and say nothing about whether the node is behind. With two distinct peers both must be reached; with
+    /// three, one peer showing more than the rest (a claim, or a branch of its own) does not hold the node.
     pub fn sync_height(&self, own: u32) -> u32 {
-        let mut heights: Vec<u32> = self
-            .peers
-            .lock()
-            .expect("peer lock")
-            .values()
-            .filter(|e| e.info.handshake && e.info.height >= own)
-            .map(|e| e.info.height)
-            .collect();
+        let mut by_node: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        for e in self.peers.lock().expect("peer lock").values().filter(|e| e.info.handshake) {
+            // a nonce of 0 is unknown: the session counts on its own
+            let key = if e.info.nonce == 0 { u64::MAX - e.info.id } else { e.info.nonce };
+            let h = by_node.entry(key).or_insert(0);
+            *h = (*h).max(e.info.height);
+        }
+        let mut heights: Vec<u32> = by_node.into_values().filter(|h| *h >= own).collect();
         heights.sort_unstable_by(|a, b| b.cmp(a));
-        heights.get(heights.len() / 2).copied().unwrap_or(own)
+        heights.get(heights.len().saturating_sub(1) / 2).copied().unwrap_or(own)
     }
 
     /// Whether session `id` said it is a full node.
@@ -824,6 +830,7 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                     info.block_only = block_only;
                     info.version = v.protocol;
                     info.height = v.height;
+                    info.nonce = v.nonce;
                     info.user_agent = v.user_agent.clone();
                     info.full = v.services & SERVICE_FULL != 0;
                 });

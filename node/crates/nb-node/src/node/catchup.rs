@@ -11,13 +11,15 @@
 //!   since the first one did, so its other peers have answered too: before they answer, a node that restarted behind
 //!   would otherwise see no peer ahead, or only a lagging one, and leave at once (btcd: no sync peer, so probably
 //!   current);
-//! - it has reached the sync height: at most one block (in flight) below the height a majority of its peers at or above
-//!   its own height show (peers below it are syncing themselves and say nothing about whether it is behind).
+//! - it has reached the sync height: more than half of its distinct peers at or above its own height are at most one
+//!   block (in flight) above it. Two sessions with the same `version` nonce are one node, counted once; peers below it
+//!   are syncing themselves and say nothing about whether it is behind.
 //!   Its own height counts only blocks it checked in full, every listed share replayed. btcd is not current below its
 //!   sync peer's height; Bitcoin Core 0.10-0.13 stayed in its initial download while more than 144 blocks below
 //!   its best header. The margin is one block because checking a block takes seconds to minutes here, and on a young
-//!   chain every block is recent. Peer heights are claims (headers are not work-checked at relay), so a majority of
-//!   peers is needed: one peer showing more than the rest can neither hold a node nor lead it.
+//!   chain every block is recent. Peer heights are claims (headers are not work-checked at relay): with three or
+//!   more peers, one showing more than the rest cannot hold the node; with two, both must be reached (the safe side:
+//!   not mining until `--mine-while-behind`).
 //!
 //! Once left, peer heights no longer count: a node that has caught up keeps giving work whatever its peers show, and
 //! only the reorg rules decide between branches. A node that cannot reach the sync height (its peers show a branch it

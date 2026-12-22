@@ -380,3 +380,62 @@ fn peers_below_the_node_do_not_lower_its_sync_height() {
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn one_node_connected_twice_counts_once() {
+    // The case seen on the testnet: at 157, one full peer at 163 and the same ledger node twice at 158 (an inbound and
+    // an outbound session). Counted per session, 158 had the majority and the node left its initial sync six blocks
+    // early; counted per node, the two distinct peers disagree and both must be reached.
+    let (node, dir) = gated("catchup-twice");
+    accept_all(&node, &Builder::of(&node).blocks(5, 600));
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let full = wire::connect(&node, p2p.addr, 1, 11);
+    let ledger_in = wire::connect_as(&node, p2p.addr, 0, 6, 0x1ED6_E700);
+    let ledger_out = wire::connect_as(&node, p2p.addr, 0, 6, 0x1ED6_E700);
+    assert!(wait_for(|| node.peer_count() == 3, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    let why = node.behind(t + 60).expect("two distinct peers, one 6 blocks ahead: held");
+    assert!(why.contains("most peers show 11"), "{why}");
+    drop((full, ledger_in, ledger_out, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn with_two_distinct_peers_both_must_be_reached() {
+    let (node, dir) = gated("catchup-two");
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let level = wire::connect(&node, p2p.addr, 1, 0);
+    let ahead = wire::connect(&node, p2p.addr, 1, 9);
+    assert!(wait_for(|| node.peer_count() == 2, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    let why = node.behind(t + 60).expect("one of two peers is ahead: held (the safe side)");
+    assert!(why.contains("most peers show 9"), "{why}");
+    // A third peer level with the node: now more than half are reached, and one peer ahead no longer holds it.
+    let level2 = wire::connect(&node, p2p.addr, 1, 0);
+    assert!(wait_for(|| node.peer_count() == 3, 10));
+    assert!(wait_for(|| node.behind(t + 60).is_none(), 10), "two of three peers reached: released");
+    drop((level, ahead, level2, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_counted_once_keeps_its_highest_height() {
+    // The same node on two sessions reporting different heights (one session saw a newer block): it counts once, at
+    // the higher one, so a stale session cannot lower the sync height.
+    let (node, dir) = gated("catchup-once-highest");
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let old = wire::connect_as(&node, p2p.addr, 1, 0, 0xA11CE);
+    let new = wire::connect_as(&node, p2p.addr, 1, 20, 0xA11CE);
+    assert!(wait_for(|| node.peer_count() == 2, 10));
+    std::thread::sleep(SETTLE + Duration::from_millis(500));
+    let why = node.behind(t + 60).expect("the one node shows 20: held");
+    assert!(why.contains("most peers show 20"), "{why}");
+    drop((old, new, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
