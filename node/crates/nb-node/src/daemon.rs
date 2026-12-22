@@ -75,6 +75,8 @@ struct Options {
     /// `--pow-budget`; `None` follows the model's shape (`Node::peer_budget`).
     pow_budget: Option<NonZeroU32>,
     trust_loopback: bool,
+    /// `--mine-while-behind`: give mining work even while the node is behind the network (`Node::behind`).
+    mine_while_behind: bool,
     /// `--ledger`: a ledger node (the node rules).
     ledger: bool,
     color: ColorMode,
@@ -100,6 +102,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         miner_lock: None,
         pow_budget: None,
         trust_loopback: false,
+        mine_while_behind: false,
         ledger: false,
         color: ColorMode::Auto,
     };
@@ -178,6 +181,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             }
             "--trust-loopback" => {
                 options.trust_loopback = true;
+                i += 1;
+            }
+            "--mine-while-behind" => {
+                options.mine_while_behind = true;
                 i += 1;
             }
             "--ledger" => {
@@ -331,6 +338,11 @@ pub fn run(args: &[String]) -> i32 {
     };
     // A chain shown invalid below the reorg limit: exit for a resync (the node rules).
     node.set_auto_resync(true);
+    // No mining work while behind the network (as Bitcoin Core during its initial download); regtest drives single nodes.
+    node.set_catchup_gate(options.network != Network::Regtest && !options.mine_while_behind);
+    if options.mine_while_behind {
+        log.note("--mine-while-behind: mining work is given even while the node is behind the network");
+    }
     if let Some(lock) = options.miner_lock {
         node.set_miner_lock(lock);
     }

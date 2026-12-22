@@ -32,6 +32,8 @@ use crate::miners::{Have, MinerSet, MinerWriter};
 use crate::p2p::{PeerInfo, PeerSet};
 use crate::params::NetworkParams;
 
+mod catchup;
+pub use catchup::MAX_TIP_AGE;
 mod chaintools;
 pub use chaintools::{ChainTip, Invalidated};
 pub(crate) mod lookup;
@@ -204,6 +206,12 @@ pub struct Node {
     pub(crate) submitting: Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>,
     /// A job push was skipped while a submitted block was checked: owed once that check ends without moving the tip.
     pub(crate) push_owed: Arc<std::sync::atomic::AtomicBool>,
+    /// No mining work while the node is behind (`catchup`): on in the daemon for mainnet and testnet.
+    pub(crate) catchup_gate: Arc<std::sync::atomic::AtomicBool>,
+    /// The node has caught up once since it started: the tip's age no longer holds work back (`catchup`).
+    pub(crate) caught_up: Arc<std::sync::atomic::AtomicBool>,
+    /// Work is held back now (`catchup`): its changes are logged once.
+    pub(crate) held_back: Arc<std::sync::atomic::AtomicBool>,
     /// One replay of states from a checkpoint at a time, and the last one's result (the parent id and its states): a
     /// replay at S6 holds two full states and allocates a gradient sum, a model copy and a bound sum per block (several
     /// GB), so replays running side by side (one per session or submission) could exhaust the host memory.
@@ -482,6 +490,9 @@ impl Node {
             replay: Arc::default(),
             submitting: Arc::default(),
             push_owed: Arc::default(),
+            catchup_gate: Arc::default(),
+            caught_up: Arc::default(),
+            held_back: Arc::default(),
             replayed: Arc::default(),
         })
     }
@@ -1202,6 +1213,9 @@ impl Node {
         if self.is_ledger() {
             return Err("a ledger node cannot mine: it holds no bound sum".into());
         }
+        if let Some(why) = self.behind_logged(now) {
+            return Err(why);
+        }
         self.empty_commitment_off_lock();
         let r = {
             let mut inner = self.lock_inner();
@@ -1366,6 +1380,11 @@ impl Node {
         let Some(lock) = self.miner_lock() else {
             return;
         };
+        // Behind the network: no job (`catchup`). The miners keep their last one until the node catches up; the push
+        // for the tip it then reaches, or the next refresh, brings them work again.
+        if self.behind_logged(now()).is_some() {
+            return;
+        }
         let (tip, height) = {
             let inner = self.lock_inner();
             (inner.state.tip_id(), inner.state.height())
