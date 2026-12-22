@@ -3,7 +3,8 @@
 //! use floating point (`nb-infer`) and read the tip's model state; nothing here touches a block.
 //!
 //! Options of `nb-node --run` (taken out before the daemon parses the rest):
-//! - `--tokenizer FILE`: the Comma v0.1 `tokenizer.json` (without it `askmodel` is unavailable);
+//! - `--tokenizer FILE`: the Comma v0.1 `tokenizer.json`; without it, `tokenizer.json` in the `--lanes` directory is
+//!   used when its SHA-256 is `TOKENIZER_SHA256` (fetched with the lane files); with neither, `askmodel` is off;
 //! - `--no-ask`: turns `askmodel` off;
 //! - `--eval-suite DIR`: the pinned evaluation suite (`nb_infer::eval`); the level is measured in the background on
 //!   the tip's model when none is cached and then every `EVAL_EVERY` blocks;
@@ -39,10 +40,19 @@ const MAX_TOKENS: i64 = 2_048;
 /// cost grows with the text, and the turn lock is held meanwhile).
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
+/// SHA-256 of the Comma v0.1 `tokenizer.json` (common-pile/comma-v0.1-2t, copied to NeuralBlock's dataset repository
+/// with the lane files). A file of that name in the lanes directory is used only with this hash.
+pub const TOKENIZER_SHA256: &str = "76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a";
+
+/// The file name of the tokenizer in the lanes directory.
+pub const TOKENIZER_FILE: &str = "tokenizer.json";
+
 /// The model-access options of the daemon.
 #[derive(Clone, Debug, Default)]
 pub struct AccessConfig {
     pub tokenizer: Option<PathBuf>,
+    /// The `--lanes` directory (left in the daemon's arguments too): where `tokenizer.json` is looked for.
+    pub lanes: Option<PathBuf>,
     pub no_ask: bool,
     pub eval_suite: Option<PathBuf>,
     /// CUDA device for the replay of listed shares.
@@ -62,6 +72,13 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
         let value = || args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i]));
         match args[i].as_str() {
             "--tokenizer" => cfg.tokenizer = Some(value()?.into()),
+            "--lanes" => {
+                // Seen here, and left for the daemon.
+                cfg.lanes = args.get(i + 1).map(PathBuf::from);
+                rest.push(args[i].clone());
+                i += 1;
+                continue;
+            }
             "--eval-suite" => cfg.eval_suite = Some(value()?.into()),
             "--gpu" => cfg.gpu = Some(value()?.parse().map_err(|_| "--gpu takes a device number".to_string())?),
             "--no-ask" => {
@@ -156,16 +173,36 @@ type LastEval = (u32, [u8; 32], Result<Evaluation, String>);
 static ACCESS: OnceLock<Access> = OnceLock::new();
 
 /// Installs the options (once per process); a tokenizer that does not load is reported and `askmodel` stays off.
+/// The tokenizer text of `cfg`: the `--tokenizer` file as given, else `tokenizer.json` in the lanes directory when its
+/// SHA-256 is `TOKENIZER_SHA256` (`Ok(None)` when there is none).
+pub fn tokenizer_text(cfg: &AccessConfig) -> Result<Option<String>, String> {
+    if let Some(p) = &cfg.tokenizer {
+        return std::fs::read_to_string(p).map(Some).map_err(|e| format!("{}: {e}", p.display()));
+    }
+    let Some(p) = cfg.lanes.as_ref().map(|d| d.join(TOKENIZER_FILE)).filter(|p| p.exists()) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if digest != TOKENIZER_SHA256 {
+        return Err(format!("{}: SHA-256 {digest}, expected {TOKENIZER_SHA256}", p.display()));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|e| format!("{}: {e}", p.display()))
+}
+
 pub fn configure(cfg: AccessConfig) {
-    let tokenizer = cfg.tokenizer.as_ref().and_then(|p| {
-        match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| Tokenizer::from_json(&t)) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                eprintln!("nb-node: cannot load the tokenizer {}: {e}; askmodel is off", p.display());
-                None
-            }
+    let tokenizer = match tokenizer_text(&cfg).and_then(|t| t.map(|t| Tokenizer::from_json(&t)).transpose()) {
+        Ok(Some(t)) => {
+            eprintln!("nb-node: tokenizer loaded: askmodel is on");
+            Some(t)
         }
-    });
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("nb-node: cannot load the tokenizer ({e}): askmodel is off");
+            None
+        }
+    };
     let _ = ACCESS.set(Access {
         cfg,
         tokenizer,
@@ -419,4 +456,43 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
         map.insert("evaluation".to_string(), Value::Object(e));
     }
     Ok(Value::Object(map))
+}
+
+#[cfg(test)]
+mod tokenizer_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nb-tok-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // `--lanes` is seen by the model-access options and still reaches the daemon.
+    #[test]
+    fn the_lanes_option_is_kept_for_the_daemon() {
+        let args: Vec<String> =
+            ["--testnet", "--lanes", "/data/lanes", "--tokenizer", "/t.json"].map(String::from).into();
+        let (rest, cfg) = take_args(&args).unwrap();
+        assert_eq!(rest, ["--testnet", "--lanes", "/data/lanes"]);
+        assert_eq!(cfg.lanes, Some(PathBuf::from("/data/lanes")));
+        assert_eq!(cfg.tokenizer, Some(PathBuf::from("/t.json")));
+    }
+
+    // Risk: a tokenizer.json in the lanes directory that is not the pinned file (damaged, or another tokenizer that
+    // would turn the model's tokens into the wrong text) is refused; none at all leaves askmodel off; a file given
+    // with --tokenizer is the operator's choice and is read as given.
+    #[test]
+    fn the_lanes_tokenizer_must_have_the_pinned_hash() {
+        let d = dir("pin");
+        let cfg = AccessConfig { lanes: Some(d.clone()), ..Default::default() };
+        assert_eq!(tokenizer_text(&cfg), Ok(None), "no file: askmodel off");
+        std::fs::write(d.join(TOKENIZER_FILE), b"{\"model\":{}}").unwrap();
+        let e = tokenizer_text(&cfg).expect_err("another file is refused");
+        assert!(e.contains("expected") && e.contains(TOKENIZER_SHA256), "{e}");
+        let given = AccessConfig { tokenizer: Some(d.join(TOKENIZER_FILE)), ..Default::default() };
+        assert_eq!(tokenizer_text(&given), Ok(Some("{\"model\":{}}".to_string())), "--tokenizer is read as given");
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

@@ -151,8 +151,8 @@ The repository's `compose.yaml` runs a miner on its own for a pool (no node), or
 git clone https://github.com/neuralblockco/neuralblock.git && cd neuralblock
 export NB_NETWORK=testnet NB_POOL=<pool host>:<port> NB_POOL_USER=tneu1q....rig1
 B=https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve
-export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst"
-export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec"
+export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst $B/9ad8c6d5fa987fffbd2c4e0ad6cae6b8e485ff8e/tokenizer.json"
+export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec 76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a"
 docker compose --profile pool-gpu up -d        # NVIDIA GPUs; --profile pool-cpu for the CPU miner
 docker compose logs -f
 ```

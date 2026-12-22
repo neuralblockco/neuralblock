@@ -36,20 +36,25 @@ commit, so the files never change.
 | --- | --- | --- | --- |
 | `testnet-warmup.lane` | blocks 1-288 | 469 MB unpacked | `7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec` |
 | `testnet-root-a.lane` | every later block | about 214 MB, 444 MB unpacked | `b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa` |
+| `tokenizer.json` | `askmodel` (optional; the Comma v0.1 tokenizer) | 4.5 MB | `76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a` |
 
 ```sh
 mkdir -p lanes && cd lanes
 B=https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve
 curl -fLO $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst
 curl -fLO $B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst
+curl -fLO $B/9ad8c6d5fa987fffbd2c4e0ad6cae6b8e485ff8e/tokenizer.json
 sha256sum -c <<'EOF'
 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec  testnet-warmup.lane.zst
 b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa  testnet-root-a.lane.zst
+76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a  tokenizer.json
 EOF
 zstd -d testnet-warmup.lane.zst && zstd -d testnet-root-a.lane.zst && cd ..
 ```
 
-The Docker images do this by themselves (below).
+The Docker images do this by themselves (below). A node started with `--lanes` loads `tokenizer.json` from there when
+its hash matches, and answers `askmodel` (the chain's model is young: its answers are noise until it has trained for a
+while).
 
 ## Peers
 
@@ -64,8 +69,8 @@ git clone https://github.com/neuralblockco/neuralblock.git neuralblock && cd neu
 export NB_NETWORK=testnet NB_P2P_PORT=17350 NB_WORK_PORT=17351 NB_RPC_PORT=17352
 export NB_MINER_ADDRESS=tneu1q...          # make one with: docker run --rm nb-node:local nb-wallet --testnet new
 B=https://huggingface.co/datasets/neuralblockco/testnet-lanes/resolve
-export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst"
-export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec"
+export NB_LANES_URL="$B/13d56db8bc8090a3716f58333846a002e0b005f9/testnet-root-a.lane.zst $B/d4e6d88f085aa8ec82e3414ae54a56c99e1e55bc/testnet-warmup.lane.zst $B/9ad8c6d5fa987fffbd2c4e0ad6cae6b8e485ff8e/tokenizer.json"
+export NB_LANES_SHA256="b462b8dda6e0bf31b22623d67a90b1cff8b8e85e1a10b05be1908ab53071d0aa 7bf843936fbdbf90a272f8665962f763bcfe13c027615a46798f48e9fd4e48ec 76d0632a5107c94f5e64b8bb40d5091d72b8452cf514189d9a569bc0a10f649a"
 docker compose --profile gpu up -d node miner-gpu    # or --profile cpu for the CPU miner
 docker compose logs -f
 ```
