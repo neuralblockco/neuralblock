@@ -211,6 +211,70 @@ fn implausible_sync_heights_are_refused() {
     }
 }
 
+// Blocks faster than this node's own spacing (an idle network catching up, as on the testnet): a sync point past the
+// node's own plausible height is taken when two independent network groups agree on it and it stays within the time
+// schedule; a lone peer cannot use that path, and nothing past the schedule cap is taken however many agree.
+#[test]
+fn a_sync_point_past_the_own_spacing_needs_two_groups_and_the_schedule() {
+    let (da, dl) = (temp_dir("es-sched-a"), temp_dir("es-sched-l"));
+    let blocks = Builder::new().blocks(3, 600);
+    let a = open_with(&da, test_network(), false);
+    for blk in &blocks {
+        a.accept_block(blk.clone()).unwrap();
+    }
+    let info = payload(&a.serve_getwsnap().unwrap());
+    let at = |h: u64| {
+        let mut p = info.clone();
+        p[..4].copy_from_slice(&(h as u32).to_le_bytes());
+        p
+    };
+    let l = ledger_of(&dl, quorum_network());
+    let own = l.plausible_sync_height();
+    let cap = l.schedule_cap();
+    assert!(cap > own + 100, "the test network's schedule allows more than the node's own spacing ({own}, {cap})");
+    let fast = own + 50;
+    // A lone peer past the own spacing: recorded, not taken.
+    for peer in 1..=4 {
+        assert!(l.sync_request(peer, 100, false).is_some());
+    }
+    assert!(l.take_wsnapinfo_from(&at(fast), 1, ip("203.0.113.5")));
+    assert_eq!(l.sync_height(), None, "one group alone cannot go past the own spacing");
+    // A second group agrees: taken.
+    assert!(l.take_wsnapinfo_from(&at(fast), 2, ip("198.51.100.7")));
+    assert_eq!(l.sync_height(), Some(fast as u32), "two independent groups, within the schedule");
+    drop(l);
+    // Past the schedule cap: refused, whatever the agreement.
+    let dl2 = temp_dir("es-sched-l2");
+    let l2 = ledger_of(&dl2, quorum_network());
+    let far = l2.schedule_cap() + 10;
+    for peer in 1..=3 {
+        assert!(l2.sync_request(peer, 100, false).is_some());
+    }
+    for (peer, addr) in [(1u64, "203.0.113.5"), (2, "198.51.100.7"), (3, "192.0.2.9")] {
+        assert!(l2.take_wsnapinfo_from(&at(far), peer, ip(addr)));
+    }
+    assert_eq!(l2.sync_height(), None, "no agreement takes a sync point past the schedule cap");
+    drop((a, l2));
+    for d in [da, dl, dl2] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+// The schedule cap follows the time since the genesis block: the expected heights plus 40 half-lives of blocks.
+#[test]
+fn the_schedule_cap_is_the_time_schedule_plus_forty_half_lives() {
+    let dl = temp_dir("es-cap");
+    let l = ledger_of(&dl, test_network());
+    let c = &l.network().chain;
+    let spacing = c.target_spacing as u64;
+    let since = nb_node::node::now().saturating_sub(c.genesis_time);
+    let expected = since / spacing + 40 * (c.half_life as u64).div_ceil(spacing);
+    let cap = l.schedule_cap();
+    assert!(cap == expected || cap == expected + 1, "{cap} vs {expected} (one block of clock drift allowed)");
+    drop(l);
+    let _ = std::fs::remove_dir_all(dl);
+}
+
 // Restart in the middle of a sync: a ledger node that connected 14 blocks below its sync point (a checkpoint at 12)
 // and stops before reaching it must open again on its stored chain.
 #[test]
