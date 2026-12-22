@@ -457,6 +457,11 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             };
             map.insert("warnings".to_string(), Value::String(warning));
             map.insert("miners".to_string(), Value::Number(node.miner_count() as i64));
+            // Why the node gives no mining work now (not connected, or in its initial sync), empty when it gives work;
+            // and whether it is in its initial sync (Bitcoin Core's `initialblockdownload`).
+            let t = crate::node::now();
+            map.insert("workheld".to_string(), Value::String(node.behind(t).unwrap_or_default()));
+            map.insert("initialsync".to_string(), Value::Bool(node.initial_sync(t).is_some()));
             let bits = node.header_at(node.height()).map(|h| h.bits).unwrap_or(net.genesis.header.bits);
             map.insert("bits".to_string(), Value::Number(bits as i64));
             let st = node.tip_state();

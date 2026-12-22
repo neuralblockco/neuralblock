@@ -75,6 +75,10 @@ struct Options {
     /// `--pow-budget`; `None` follows the model's shape (`Node::peer_budget`).
     pow_budget: Option<NonZeroU32>,
     trust_loopback: bool,
+    /// `--mine-while-behind`: give mining work even during the initial sync (`Node::behind`).
+    mine_while_behind: bool,
+    /// `--max-tip-age SECS`: a tip older than this keeps the node in its initial sync (Bitcoin Core's `-maxtipage`).
+    max_tip_age: Option<u64>,
     /// `--ledger`: a ledger node (the node rules).
     ledger: bool,
     color: ColorMode,
@@ -100,6 +104,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         miner_lock: None,
         pow_budget: None,
         trust_loopback: false,
+        mine_while_behind: false,
+        max_tip_age: None,
         ledger: false,
         color: ColorMode::Auto,
     };
@@ -179,6 +185,18 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--trust-loopback" => {
                 options.trust_loopback = true;
                 i += 1;
+            }
+            "--mine-while-behind" => {
+                options.mine_while_behind = true;
+                i += 1;
+            }
+            "--max-tip-age" => {
+                let secs: u64 = value(i)?.parse().map_err(|_| "--max-tip-age takes seconds".to_string())?;
+                if secs == 0 {
+                    return Err("--max-tip-age takes a positive number of seconds".into());
+                }
+                options.max_tip_age = Some(secs);
+                i += 2;
             }
             "--ledger" => {
                 options.ledger = true;
@@ -331,6 +349,18 @@ pub fn run(args: &[String]) -> i32 {
     };
     // A chain shown invalid below the reorg limit: exit for a resync (the node rules).
     node.set_auto_resync(true);
+    // A stored chain that disagrees with the release's checkpoints is synced again (exits for the supervisor).
+    if !node.enforce_stored_checkpoints() {
+        return 75;
+    }
+    // No mining work during the initial sync (as Bitcoin Core's and btcd's); regtest drives single nodes.
+    node.set_catchup_gate(options.network != Network::Regtest && !options.mine_while_behind);
+    if let Some(secs) = options.max_tip_age {
+        node.set_max_tip_age(secs);
+    }
+    if options.mine_while_behind {
+        log.note("--mine-while-behind: mining work is given even during the initial sync");
+    }
     if let Some(lock) = options.miner_lock {
         node.set_miner_lock(lock);
     }
@@ -727,6 +757,14 @@ mod tests {
             assert!(parse_options(&args(&["--max-peers", bad])).is_err(), "{bad}");
         }
         assert_eq!(parse_options(&args(&["--sync-sources", "1"])).unwrap().sync_sources, Some(1));
+        assert!(!parse_options(&args(&["--testnet"])).unwrap().mine_while_behind, "the gate is on by default");
+        assert!(parse_options(&args(&["--mine-while-behind"])).unwrap().mine_while_behind);
+        assert_eq!(parse_options(&args(&["--max-tip-age", "3600"])).unwrap().max_tip_age, Some(3600));
+        assert_eq!(parse_options(&args(&["--testnet"])).unwrap().max_tip_age, None);
+        for bad in ["0", "-1", "x", ""] {
+            assert!(parse_options(&args(&["--max-tip-age", bad])).is_err(), "{bad}");
+        }
+        assert!(parse_options(&args(&["--max-tip-age"])).is_err(), "needs a value");
         assert_eq!(parse_options(&[]).unwrap().sync_sources, None);
         for bad in ["0", "9", "x"] {
             assert!(parse_options(&args(&["--sync-sources", bad])).is_err(), "{bad}");

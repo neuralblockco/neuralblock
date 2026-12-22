@@ -23,6 +23,9 @@ impl Node {
         if self.is_ledger() {
             return Err("a ledger node cannot mine: it holds no bound sum".into());
         }
+        if let Some(why) = self.behind_logged(now) {
+            return Err(why);
+        }
         let r = {
             let mut inner = self.lock_inner();
             let NodeInner { state, mempool, work, .. } = &mut *inner;

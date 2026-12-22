@@ -32,7 +32,10 @@ use crate::miners::{Have, MinerSet, MinerWriter};
 use crate::p2p::{PeerInfo, PeerSet};
 use crate::params::NetworkParams;
 
+mod catchup;
+pub use catchup::MAX_TIP_AGE;
 mod chaintools;
+mod checkpoints;
 pub use chaintools::{ChainTip, Invalidated};
 pub(crate) mod lookup;
 use lookup::{branch_to, fork_height, locator_start, prune_side_models, states_plan};
@@ -204,6 +207,18 @@ pub struct Node {
     pub(crate) submitting: Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>,
     /// A job push was skipped while a submitted block was checked: owed once that check ends without moving the tip.
     pub(crate) push_owed: Arc<std::sync::atomic::AtomicBool>,
+    /// No mining work during the initial sync (`catchup`): on in the daemon for mainnet and testnet.
+    pub(crate) catchup_gate: Arc<std::sync::atomic::AtomicBool>,
+    /// The node left its initial sync (latched, `catchup`).
+    pub(crate) caught_up: Arc<std::sync::atomic::AtomicBool>,
+    /// Work is held back now (`catchup`): its changes are logged once.
+    pub(crate) held_back: Arc<std::sync::atomic::AtomicBool>,
+    /// The maximum tip age of the initial sync, seconds (`catchup`; `--max-tip-age`).
+    pub(crate) max_tip_age: Arc<std::sync::atomic::AtomicU64>,
+    /// When a peer first completed its handshake, and how long the node then waits for its other peers before it may
+    /// leave the initial sync (`catchup`).
+    pub(crate) first_peer_at: Arc<Mutex<Option<std::time::Instant>>>,
+    pub(crate) sync_settle_ms: Arc<std::sync::atomic::AtomicU64>,
     /// One replay of states from a checkpoint at a time, and the last one's result (the parent id and its states): a
     /// replay at S6 holds two full states and allocates a gradient sum, a model copy and a bound sum per block (several
     /// GB), so replays running side by side (one per session or submission) could exhaust the host memory.
@@ -482,6 +497,12 @@ impl Node {
             replay: Arc::default(),
             submitting: Arc::default(),
             push_owed: Arc::default(),
+            catchup_gate: Arc::default(),
+            caught_up: Arc::default(),
+            held_back: Arc::default(),
+            max_tip_age: Arc::new(catchup::MAX_TIP_AGE.into()),
+            first_peer_at: Arc::default(),
+            sync_settle_ms: Arc::new((catchup::SYNC_SETTLE_SECS * 1000).into()),
             replayed: Arc::default(),
         })
     }
@@ -816,6 +837,10 @@ impl Node {
                 return Err(NodeError::Orphan);
             };
             let parent_height = *inner.heights.get(&block.header.parent).ok_or(NodeError::Orphan)?;
+            // The release's checkpoints, before any replay: a block they refuse costs nothing to turn away.
+            if let Some(why) = self.checkpoint_refusal(&inner, parent_height + 1, &id) {
+                return Err(NodeError::Header(why));
+            }
             (parent, parent_height, states_plan(&inner, &block.header.parent).ok_or(NodeError::Orphan)?)
         };
         // The parent's states when they are not kept (a block whose parent is below the tip, such as a competing block
@@ -1202,6 +1227,9 @@ impl Node {
         if self.is_ledger() {
             return Err("a ledger node cannot mine: it holds no bound sum".into());
         }
+        if let Some(why) = self.behind_logged(now) {
+            return Err(why);
+        }
         self.empty_commitment_off_lock();
         let r = {
             let mut inner = self.lock_inner();
@@ -1360,12 +1388,19 @@ impl Node {
         // One push at a time: a job on an older tip never reaches the miners after a job on a newer one.
         let mut pushed_at = self.job_push.lock().expect("job push");
         *pushed_at = now();
+        // Every new tip may end the initial sync, miners or not (Bitcoin Core updates it at ConnectTip).
+        let _ = self.initial_sync(now());
         if self.miners.is_empty() {
             return;
         }
         let Some(lock) = self.miner_lock() else {
             return;
         };
+        // In the initial sync: no job (`catchup`); the miners were told to stop. The push for the tip that ends it, or
+        // the next refresh, brings them work again.
+        if self.behind_logged(now()).is_some() {
+            return;
+        }
         let (tip, height) = {
             let inner = self.lock_inner();
             (inner.state.tip_id(), inner.state.height())

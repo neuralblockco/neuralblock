@@ -85,6 +85,12 @@ cargo build --release -p nb-node -p nb-gpuminer --features nb-node/cuda,nb-gpumi
 ./target/release/nb-miner-gpu --node 127.0.0.1:17351 --data ../lanes   # every GPU by default; --devices 0,1 picks some
 ```
 
+A solo miner gets no work while its node is still syncing (as Bitcoin Core): until the node's tip is at most 24 hours
+old, it has passed the release's last checkpoint, it is connected to at least one peer, and it is within one block of the
+height most of its peers show. The
+node logs `mining work held: ...` and `getinfo` shows the reason in `workheld`; work starts by itself once the node has
+caught up. `--mine-while-behind` overrides this (only for a network whose miners all stopped for more than a day).
+
 Prebuilt binaries are attached to each release: the plain build (node, wallet, CPU miner) for Linux, macOS and Windows,
 and the CUDA build (full node and GPU miner) for Linux x86_64. On Windows, run a full node or the GPU miner in WSL2 with
 the Linux CUDA build; the plain Windows build runs ledger nodes, wallets and the CPU miner.
