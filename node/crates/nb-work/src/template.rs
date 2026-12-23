@@ -484,7 +484,13 @@ impl Work {
     /// parent, height and model, so the tip's commitment is the sibling's too (`model_root` of the parent, tag 1 of the
     /// same step on the same list, tag 2 of its sum, tag 3 of the same history). Its attempts are shares of that same
     /// round, so mining it keeps adding to the round; it carries no transactions (the mempool is on the tip's UTXO set).
-    fn make_sibling_job(&mut self, state: &ChainState, miner_lock: [u8; 32], lane: u8, now: u64) -> Result<u64, String> {
+    fn make_sibling_job(
+        &mut self,
+        state: &ChainState,
+        miner_lock: [u8; 32],
+        lane: u8,
+        now: u64,
+    ) -> Result<u64, String> {
         let h = state.height();
         if h < 2 {
             return Err("the tip's round is short and there is no sibling below height 2".into());
@@ -494,8 +500,12 @@ impl Work {
         if lane as usize >= st_pp.lanes() {
             return Err(format!("lane {lane} is not a lane of the tip's parent"));
         }
-        let witness =
-            p.txs.first().and_then(|cb| cb.inputs.first()).map(|i| i.witness.clone()).ok_or("the tip has no coinbase")?;
+        let witness = p
+            .txs
+            .first()
+            .and_then(|cb| cb.inputs.first())
+            .map(|i| i.witness.clone())
+            .ok_or("the tip has no coinbase")?;
         let bind = state.params.verify_bind(h + 2) >= 1;
         nb_chain::ledger::parse_commitment(&witness, h, bind).ok_or("the tip's commitment does not parse")?;
         let prefix = witness[..40 + 2 + 34 * if bind { 3 } else { 2 }].to_vec();
