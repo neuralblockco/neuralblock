@@ -547,28 +547,42 @@ pub struct ReferenceEngine;
 /// One CPU batch at a time, process-wide. Each batch holds model-sized buffers (the attempt's gradients and a sum), and
 /// when a remote or device evaluator stops answering every waiting call falls back here at once: run side by side they
 /// took a node from 6 GB to its memory limit within a minute (a testnet node, 20 calls), with no gain on a few cores.
-static CPU_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A first-come, first-served gate: `(next ticket, ticket served)`. A plain mutex is not fair: a thread that releases it
+/// and asks again at once usually gets it back, so a long call that gives it up between chunks still starved a short
+/// one. With tickets, turns go strictly in order and a long call's next chunk queues behind whoever waits.
+static CPU_GATE: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
 /// Batches running on the CPU engine now, and the most seen at once (tests).
 static CPU_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CPU_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Holds the CPU gate for one batch.
-struct CpuTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+/// A turn of the CPU gate (one chunk of attempts); the next ticket is served when it is dropped, a panic included.
+struct CpuTurn;
 
 impl CpuTurn {
     fn take() -> CpuTurn {
         use std::sync::atomic::Ordering;
-        let g = CPU_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cv) = &CPU_GATE;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.0;
+        g.0 += 1;
+        while g.1 != ticket {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
         let now = CPU_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
         CPU_PEAK.fetch_max(now, Ordering::SeqCst);
-        CpuTurn(g)
+        CpuTurn
     }
 }
 
 impl Drop for CpuTurn {
     fn drop(&mut self) {
         CPU_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let (lock, cv) = &CPU_GATE;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+        cv.notify_all();
     }
 }
 
