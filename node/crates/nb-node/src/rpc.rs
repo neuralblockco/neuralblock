@@ -476,6 +476,33 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("attempts".to_string(), Value::Number(st.a_total.min(i64::MAX as u64) as i64));
             map.insert("workport".to_string(), Value::Number(net.work_port as i64));
             map.insert("p2pport".to_string(), Value::Number(net.p2p_port as i64));
+            // The minimum share list of a block found now on the tip, and the listable shares held for it (pools pace
+            // their share checks against these; the consensus rules).
+            // The open round (attempts on the tip, listed by its grandchild): the shares held and the full-round minimum
+            // it will need, which grows with its length up to a full round (`openkfull` at 600 s).
+            let (min, held, open_held, open_full, tip_time) = {
+                let inner = node.lock_inner();
+                let min = nb_work::template::min_shares_next(&inner.state, t);
+                let held = inner.state.listable_shares(inner.work.records(&inner.state.tip().header.parent)).len();
+                let tip = inner.state.tip_state();
+                let mut times = tip.times.clone();
+                times.push(t);
+                let over = times.len().saturating_sub(nb_chain::params::RECENT_TIMES);
+                times.drain(..over);
+                let slow = nb_chain::slow_chain(&times, inner.state.params.target_spacing.max(1));
+                let ratio = inner.state.params.share_ratio(tip.stacked);
+                let div = if slow { nb_chain::params::SLOW_SHARE_DIV } else { nb_chain::params::MIN_SHARE_DIV };
+                (min, held, inner.work.records(&inner.state.tip_id()).len(), ratio / div, tip.time)
+            };
+            map.insert("kmin".to_string(), Value::Number(min.kmin as i64));
+            map.insert("kminexempt".to_string(), Value::String(min.exempt.unwrap_or("").into()));
+            map.insert("slowchain".to_string(), Value::Bool(min.slow));
+            map.insert("roundheld".to_string(), Value::Number(held as i64));
+            map.insert("openheld".to_string(), Value::Number(open_held as i64));
+            map.insert("openkfull".to_string(), Value::Number(open_full.min(i64::MAX as u64) as i64));
+            map.insert("tiptime".to_string(), Value::Number(tip_time.min(i64::MAX as u64) as i64));
+            let ratio = { node.network().chain.share_ratio(node.tip_state().stacked) };
+            map.insert("shareratio".to_string(), Value::Number(ratio.min(i64::MAX as u64) as i64));
             Ok(Value::Object(map))
         }
         // The model of the tip: its root (what the next coinbase commits to), profile, growth state and lane targets.
@@ -545,6 +572,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             let id = block_hash(params)?;
             node.precious_block(id).map(|_| Value::Null).map_err(tool_error)
         }
+        "getroundstats" => crate::rpc_chain::getroundstats(node, params),
         "getchaintips" => Ok(Value::Array(
             node.chain_tips()
                 .into_iter()

@@ -75,6 +75,19 @@ impl DataTree {
     }
 }
 
+/// `MIN_SHARE_DIV`: a full round lists at least `SHARE_RATIO / MIN_SHARE_DIV` shares (the consensus rules).
+pub const MIN_SHARE_DIV: u64 = 2;
+/// `SLOW_SHARE_DIV`: on a slow chain, `SHARE_RATIO / SLOW_SHARE_DIV`.
+pub const SLOW_SHARE_DIV: u64 = 4;
+/// `SHORT_ROUND_SECS`: a round shorter than this needs no minimum.
+pub const SHORT_ROUND_SECS: i64 = 120;
+/// `SLOW_CHAIN_FACTOR`: the chain is slow while the median of its last 11 intervals exceeds this many spacings.
+pub const SLOW_CHAIN_FACTOR: i64 = 2;
+/// `LATE_PARENT_SECS`: a block dated at least this long after its parent needs half the minimum.
+pub const LATE_PARENT_SECS: i64 = 2_400;
+/// Block times kept in a block state for the slow-chain median (the block and its 11 predecessors: 11 intervals).
+pub const RECENT_TIMES: usize = 12;
+
 #[derive(Clone)]
 pub struct ChainParams {
     /// `GENESIS_TIME`: the genesis block's time and the time base of lane 0's ASERT anchor.
@@ -107,6 +120,9 @@ pub struct ChainParams {
     pub verify_bind: u8,
     /// `MAX_DELTA_BYTES`: the coded update per active set per block (1.01).
     pub max_delta_bytes: u64,
+    /// `MIN_SHARES_FROM`: the first height at which the minimum share list is checked (the consensus rules); `None`:
+    /// never (regtest, unless a test sets it).
+    pub min_shares_from: Option<u32>,
     /// The attempt evaluator (`None`: the C reference on the CPU). Not a consensus value: every evaluator must agree.
     pub evaluator: Option<Arc<dyn Evaluator>>,
     /// Ledger mode (the node rules; `None`: a full node). Not a consensus value: a ledger node checks each block's

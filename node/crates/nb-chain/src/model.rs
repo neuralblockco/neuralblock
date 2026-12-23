@@ -24,7 +24,10 @@ use nb_pow::neuralhash::{GradSum, State};
 
 use crate::block::{Block, ShareRecord};
 use crate::ledger::{BindRef, LedgerSource, parse_commitment};
-use crate::params::{ChainParams, MAX_LANE_RUN, share_target};
+use crate::params::{
+    ChainParams, LATE_PARENT_SECS, MAX_LANE_RUN, MIN_SHARE_DIV, SHORT_ROUND_SECS, SLOW_CHAIN_FACTOR, SLOW_SHARE_DIV,
+    share_target,
+};
 use crate::work::Work;
 
 /// The ASERT anchor of a lane.
@@ -97,6 +100,9 @@ pub struct BlockState {
     pub lane_run: u32,
     /// This block's time: ASERT counts every lane's schedule from the chain tip's time.
     pub time: u64,
+    /// The times of this block and of up to `RECENT_TIMES − 1` predecessors, oldest first: the slow-chain median of the
+    /// minimum share list (the consensus rules). Not in state files: rebuilt from the stored chain when one is read.
+    pub times: Vec<u64>,
     /// The history tree over the blocks after genesis up to this one; a child's tag 3 commits to its root.
     pub history: crate::history::History,
     /// Ledger node in initial sync: the block was connected below the sync point without its winning-attempt check,
@@ -146,6 +152,32 @@ impl std::fmt::Display for ProofError {
 
 impl std::error::Error for ProofError {}
 
+/// The minimum share list of a block (the consensus rules), and why it is what it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinShares {
+    /// The fewest shares the block may list.
+    pub kmin: usize,
+    /// The exemption that set it to zero: `early`, `growth` or `short-round`.
+    pub exempt: Option<&'static str>,
+    /// The chain was slow (the quarter-round minimum applied).
+    pub slow: bool,
+    /// The block is dated at least `LATE_PARENT_SECS` after its parent (the minimum was halved).
+    pub late: bool,
+    /// `D`: the length of the parent's round by its timestamps, signed.
+    pub round_secs: i64,
+}
+
+/// Whether the median of the intervals between consecutive `times` (a block and its predecessors, oldest first) exceeds
+/// `SLOW_CHAIN_FACTOR` spacings. Fewer than two times: not slow.
+pub fn slow_chain(times: &[u64], spacing: i64) -> bool {
+    let mut gaps: Vec<i64> = times.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
+    if gaps.is_empty() {
+        return false;
+    }
+    gaps.sort_unstable();
+    gaps[gaps.len() / 2] > SLOW_CHAIN_FACTOR * spacing
+}
+
 impl ChainParams {
     /// The state of the genesis block: the initial model of the genesis id with its GEXP calibrated on record 0 of
     /// the root lane file, lane 0 anchored at the genesis.
@@ -180,6 +212,7 @@ impl ChainParams {
             last_lane: 0,
             lane_run: 0,
             time: genesis.time,
+            times: vec![genesis.time],
             history: crate::history::History::default(),
             assumed: false,
         }
@@ -505,6 +538,34 @@ impl ChainParams {
         Ok((st, capped))
     }
 
+    /// The minimum share list of a block at `height` dated `time`, child of the block whose state is `st_p`, whose
+    /// parent's state is `st_pp` (the consensus rules). The block lists shares of `P`'s round, which ran from `PP`
+    /// until `P`: `D = time(P) − time(PP)`.
+    pub fn min_shares(&self, height: u32, time: u64, st_p: &BlockState, st_pp: &BlockState) -> MinShares {
+        let round_secs = st_p.time as i64 - st_pp.time as i64;
+        let spacing = self.target_spacing.max(1);
+        let slow = slow_chain(&st_p.times, spacing);
+        let late = time as i64 - st_p.time as i64 >= LATE_PARENT_SECS;
+        let exempt = if self.min_shares_from.is_none_or(|from| height < from) || height <= 2 {
+            Some("early")
+        } else if st_p.event_applied {
+            Some("growth")
+        } else if round_secs < SHORT_ROUND_SECS {
+            Some("short-round")
+        } else {
+            None
+        };
+        let kmin = if exempt.is_some() {
+            0
+        } else {
+            let ratio = self.share_ratio(st_pp.stacked);
+            let full = ratio / if slow { SLOW_SHARE_DIV } else { MIN_SHARE_DIV };
+            let k = (full as u128 * round_secs.clamp(0, spacing) as u128 / spacing as u128) as usize;
+            if late { k / 2 } else { k }
+        };
+        MinShares { kmin, exempt, slow, late, round_secs }
+    }
+
     /// The checks of a block that need no attempt (the consensus rules step 1): lane, bits, binding bits, lane
     /// run, share-list shape. Returns the lane, the target, the work (the block's and each listed share's), the lane
     /// run ending at the block and the keyed share records (key, share target, record) in list order.
@@ -574,6 +635,11 @@ impl ChainParams {
                 share_work = share_work + Work::of_target(t);
             }
         }
+        // The minimum share list (the consensus rules).
+        let min = self.min_shares(height, block.header.time, st_p, st_pp);
+        if shares.len() < min.kmin {
+            return Err(ProofError::Shape("fewer shares than the minimum share list"));
+        }
         // The history leaf takes "work(X) the block's contribution to chainwork before the share cap (its target's
         // work plus each listed share's)" (the consensus rules, tag 3); chainwork takes the capped `block_work` (§6).
         let work = (target_work + share_work, Work::block_work(target_work, share_work));
@@ -612,6 +678,13 @@ impl ChainParams {
             last_lane: lane as u8,
             lane_run: run,
             time: block.header.time,
+            times: {
+                let mut t = st_p.times.clone();
+                t.push(block.header.time);
+                let over = t.len().saturating_sub(crate::params::RECENT_TIMES);
+                t.drain(..over);
+                t
+            },
             history: st_p.history.clone(),
             assumed: st_p.assumed,
         }

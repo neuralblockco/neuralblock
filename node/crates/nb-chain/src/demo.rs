@@ -48,6 +48,7 @@ pub fn regtest_params(genesis_time: u64) -> ChainParams {
         checkpoint_every: 12,
         verify_bind: 2,
         max_delta_bytes: 64 << 20,
+        min_shares_from: None,
         evaluator: None,
         ledger: None,
         profile_base: base,

@@ -36,6 +36,8 @@ mod tests_h2;
 #[cfg(test)]
 mod tests_ledger;
 #[cfg(test)]
+mod tests_min_shares;
+#[cfg(test)]
 mod tests_regress_a;
 #[cfg(test)]
 mod tests_regress_b;
@@ -46,7 +48,7 @@ mod tests_tx;
 pub use nb_tx::{address, tx};
 
 pub use block::{Block, ShareRecord};
-pub use model::{BlockState, EventKind, LaneAnchor, Pending, ProofError};
+pub use model::{BlockState, EventKind, LaneAnchor, MinShares, Pending, ProofError, slow_chain};
 pub use params::{ChainParams, DataTree, subsidy, treasury};
 pub use state::{ChainError, ChainState, HeaderError, OutPoint, Utxo};
 pub use tx::{COIN, Lock, Transaction, TxIn, TxOut};

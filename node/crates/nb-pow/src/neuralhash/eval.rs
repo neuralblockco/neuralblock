@@ -253,6 +253,141 @@ pub struct HostResident {
     pub replayed: std::sync::atomic::AtomicUsize,
 }
 
+/// A device's resident running sums with a host fallback: the device keeps them while it has room (its own
+/// `resident_add` / `resident_list`); once it turns them off (its model and the sums do not fit side by side, e.g. a
+/// miner shares the card), they are kept on the host around the same device (`HostResident`: each batch's gradient
+/// sum is computed on the device and added to a host sum), so a block's list is still summed while its round runs and
+/// its commitment is ready in seconds (the node rules, minimum share list). A round that moves from the device to the
+/// host mid-way is reconciled at list time like any other (the listed shares the host sum lacks are replayed then).
+pub struct HostFallback {
+    device: Arc<dyn Evaluator>,
+    host: HostResident,
+}
+
+impl HostFallback {
+    pub fn new(device: Arc<dyn Evaluator>) -> HostFallback {
+        HostFallback { host: HostResident::new(device.clone()), device }
+    }
+
+    /// Whether the sums are on the host now.
+    pub fn on_host(&self) -> bool {
+        !self.device.has_resident_sums()
+    }
+
+    /// Attempts the host sums evaluated (tests).
+    pub fn host_replayed(&self) -> usize {
+        self.host.replayed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Evaluator for HostFallback {
+    fn tickets(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.tickets(state, weights_id, items, bind)
+    }
+
+    fn add_to_sum(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        sign: i8,
+        bind: Bind,
+        sum: &mut GradSum,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.add_to_sum(state, weights_id, items, sign, bind, sum)
+    }
+
+    fn read_sum(&self, sum: &mut GradSum) -> Result<(), EvalError> {
+        self.device.read_sum(sum)
+    }
+
+    fn is_reference(&self) -> bool {
+        self.device.is_reference()
+    }
+
+    fn in_service(&self) -> bool {
+        self.device.in_service()
+    }
+
+    fn report_mismatch(&self, why: &str) {
+        self.device.report_mismatch(why)
+    }
+
+    fn has_second_path(&self) -> bool {
+        self.device.has_second_path()
+    }
+
+    fn tickets_second(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.tickets_second(state, weights_id, items, bind)
+    }
+
+    fn add_to_sum_second(
+        &self,
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        sign: i8,
+        bind: Bind,
+        sum: &mut GradSum,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        self.device.add_to_sum_second(state, weights_id, items, sign, bind, sum)
+    }
+
+    fn tiebreaker(&self) -> Option<Arc<dyn Evaluator>> {
+        self.device.tiebreaker()
+    }
+
+    fn has_resident_sums(&self) -> bool {
+        true
+    }
+
+    fn resident_add(
+        &self,
+        round: &[u8; 32],
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<Vec<Outcome>, EvalError> {
+        if self.device.has_resident_sums() {
+            match self.device.resident_add(round, state, weights_id, items, bind) {
+                Ok(out) => return Ok(out),
+                // A real error of a device that still keeps sums: the caller replays the list in full.
+                Err(e) if self.device.has_resident_sums() => return Err(e),
+                // The device turned its sums off on this call: the host takes over from here.
+                Err(_) => {}
+            }
+        }
+        self.host.resident_add(round, state, weights_id, items, bind)
+    }
+
+    fn resident_list(
+        &self,
+        round: &[u8; 32],
+        state: &State,
+        weights_id: &[u8; 32],
+        items: &[Item],
+        bind: Bind,
+    ) -> Result<(GradSum, Vec<Outcome>), EvalError> {
+        if self.device.has_resident_sums() {
+            return self.device.resident_list(round, state, weights_id, items, bind);
+        }
+        self.host.resident_list(round, state, weights_id, items, bind)
+    }
+}
+
 /// Rounds a backend keeps resident sums of (the two live rounds: the tip's and its parent's).
 pub const RESIDENT_ROUNDS: usize = 2;
 
@@ -412,34 +547,89 @@ pub struct ReferenceEngine;
 /// One CPU batch at a time, process-wide. Each batch holds model-sized buffers (the attempt's gradients and a sum), and
 /// when a remote or device evaluator stops answering every waiting call falls back here at once: run side by side they
 /// took a node from 6 GB to its memory limit within a minute (a testnet node, 20 calls), with no gain on a few cores.
-static CPU_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A first-come, first-served gate: `(next ticket, ticket served)`. A plain mutex is not fair: a thread that releases it
+/// and asks again at once usually gets it back, so a long call that gives it up between chunks still starved a short
+/// one. With tickets, turns go strictly in order and a long call's next chunk queues behind whoever waits.
+static CPU_GATE: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
 /// Batches running on the CPU engine now, and the most seen at once (tests).
 static CPU_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CPU_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Holds the CPU gate for one batch.
-struct CpuTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+/// A turn of the CPU gate (one chunk of attempts); the next ticket is served when it is dropped, a panic included.
+struct CpuTurn;
 
 impl CpuTurn {
     fn take() -> CpuTurn {
         use std::sync::atomic::Ordering;
-        let g = CPU_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cv) = &CPU_GATE;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.0;
+        g.0 += 1;
+        while g.1 != ticket {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
         let now = CPU_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
         CPU_PEAK.fetch_max(now, Ordering::SeqCst);
-        CpuTurn(g)
+        CpuTurn
     }
 }
 
 impl Drop for CpuTurn {
     fn drop(&mut self) {
         CPU_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let (lock, cv) = &CPU_GATE;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+        cv.notify_all();
     }
 }
 
 /// The most CPU-engine batches that ran at once in this process (1 with the gate).
 pub fn cpu_peak() -> usize {
     CPU_PEAK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Attempts a call runs per turn of the CPU gate. A long call (a list's commitment: thousands of attempts, hours on a
+/// small server's CPU) gives the gate up between chunks, so a short call (a block's own attempt) waits seconds, not
+/// hours (a testnet node froze at a block whose single attempt waited behind such a list).
+pub const CPU_CHUNK: usize = 8;
+
+/// Calls of more than `CPU_CHUNK` attempts that may hold a model-sized sum at once (memory: each holds one); short
+/// calls do not count, so they never wait for a slot.
+pub const CPU_SUM_SLOTS: usize = 2;
+
+static SUM_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+static SUM_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A slot of `CPU_SUM_SLOTS`, held while a long summing call runs.
+struct SumSlot;
+
+impl SumSlot {
+    fn take() -> SumSlot {
+        let (lock, cv) = &SUM_SLOTS;
+        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= CPU_SUM_SLOTS {
+            n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        SUM_PEAK.fetch_max(*n, std::sync::atomic::Ordering::SeqCst);
+        SumSlot
+    }
+}
+
+impl Drop for SumSlot {
+    fn drop(&mut self) {
+        let (lock, cv) = &SUM_SLOTS;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        cv.notify_one();
+    }
+}
+
+/// The most long summing calls that held a sum at once (tests).
+pub fn sum_peak() -> usize {
+    SUM_PEAK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 impl ReferenceEngine {
@@ -456,14 +646,15 @@ impl Evaluator for ReferenceEngine {
         items: &[Item],
         bind: Bind,
     ) -> Result<Vec<Outcome>, EvalError> {
-        let _turn = CpuTurn::take();
-        Ok(items
-            .iter()
-            .map(|it| {
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(CPU_CHUNK) {
+            let _turn = CpuTurn::take();
+            for it in chunk {
                 let a = ReferenceEngine::attempt(state, it, bind);
-                Outcome { ticket: a.ticket(), hmax: a.hmax() }
-            })
-            .collect())
+                out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
+            }
+        }
+        Ok(out)
     }
 
     fn add_to_sum(
@@ -475,13 +666,16 @@ impl Evaluator for ReferenceEngine {
         bind: Bind,
         sum: &mut GradSum,
     ) -> Result<Vec<Outcome>, EvalError> {
-        let _turn = CpuTurn::take();
+        let _slot = (items.len() > CPU_CHUNK).then(SumSlot::take);
         let mut part = GradSum::new(state.profile());
         let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            let a = ReferenceEngine::attempt(state, it, bind);
-            out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
-            part.add(&a);
+        for chunk in items.chunks(CPU_CHUNK) {
+            let _turn = CpuTurn::take();
+            for it in chunk {
+                let a = ReferenceEngine::attempt(state, it, bind);
+                out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
+                part.add(&a);
+            }
         }
         if sign >= 0 {
             sum.merge(&part);
@@ -590,6 +784,97 @@ mod tests {
         (0..n).map(|i| Item { key: *blake3::hash(&[lane as u8, i, 7]).as_bytes(), lane, dataset: ds.clone() }).collect()
     }
 
+    /// A device stand-in: the reference's attempts, with resident sums of its own until `off` is set (then it refuses
+    /// them, as a device whose model and sums no longer fit).
+    struct Device {
+        sums: HostResident,
+        off: std::sync::atomic::AtomicBool,
+    }
+
+    impl Evaluator for Device {
+        fn tickets(&self, s: &State, w: &[u8; 32], i: &[Item], b: Bind) -> Result<Vec<Outcome>, EvalError> {
+            Reference.tickets(s, w, i, b)
+        }
+        fn add_to_sum(
+            &self,
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            g: i8,
+            b: Bind,
+            sum: &mut GradSum,
+        ) -> Result<Vec<Outcome>, EvalError> {
+            Reference.add_to_sum(s, w, i, g, b, sum)
+        }
+        fn has_resident_sums(&self) -> bool {
+            !self.off.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn resident_add(
+            &self,
+            r: &[u8; 32],
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            b: Bind,
+        ) -> Result<Vec<Outcome>, EvalError> {
+            if !self.has_resident_sums() {
+                return Err(EvalError("no room".into()));
+            }
+            self.sums.resident_add(r, s, w, i, b)
+        }
+        fn resident_list(
+            &self,
+            r: &[u8; 32],
+            s: &State,
+            w: &[u8; 32],
+            i: &[Item],
+            b: Bind,
+        ) -> Result<(GradSum, Vec<Outcome>), EvalError> {
+            if !self.has_resident_sums() {
+                return Err(EvalError("no room".into()));
+            }
+            self.sums.resident_list(r, s, w, i, b)
+        }
+    }
+
+    // A device without room for resident sums (a miner on the same card): the sums are kept on the host around it, and
+    // a list's sum is exactly the from-scratch sum of the list. A device that keeps its sums is used as is. A device
+    // that turns them off mid-round hands over to the host, and the list is still exact (reconciled at list time).
+    #[test]
+    fn resident_sums_fall_back_to_the_host_and_stay_exact() {
+        use std::sync::atomic::Ordering;
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let bind = Bind { level: 0, sum: &empty };
+        let round = [5u8; 32];
+        let list = items(&ds, 0, 6);
+        let mut want = GradSum::new(&profile);
+        let want_out = Reference.add_to_sum(&st, &wid, &list, 1, bind, &mut want).unwrap();
+        for case in ["device keeps them", "no room from the start", "turns off mid-round"] {
+            let dev = Arc::new(Device {
+                sums: HostResident::new(Arc::new(Reference)),
+                off: (case == "no room from the start").into(),
+            });
+            let fb = HostFallback::new(dev.clone());
+            assert!(fb.has_resident_sums(), "{case}: resident sums are always available");
+            fb.resident_add(&round, &st, &wid, &list[..3], bind).expect("first relay batch");
+            if case == "turns off mid-round" {
+                dev.off.store(true, Ordering::SeqCst);
+            }
+            fb.resident_add(&round, &st, &wid, &list[3..], bind).expect("second relay batch");
+            let (got, out) = fb.resident_list(&round, &st, &wid, &list, bind).expect("the list's sum");
+            assert_eq!(out, want_out, "{case}: outcomes");
+            assert_eq!(got.fingerprint(), want.fingerprint(), "{case}: the sum is exactly the list's");
+            assert_eq!(fb.on_host(), case != "device keeps them", "{case}");
+            match case {
+                "device keeps them" => assert_eq!(fb.host_replayed(), 0, "nothing on the host"),
+                "no room from the start" => assert_eq!(fb.host_replayed(), 6, "every share once, at relay time"),
+                _ => assert!(fb.host_replayed() >= 3, "the host took over the rest"),
+            }
+        }
+    }
+
     // Risk: when the remote verifiers stop answering, every waiting call falls back to the CPU engine at once. Eight
     // threads calling it together run one batch at a time (memory bounded to one batch), and every call still gets
     // exactly the result it gets alone.
@@ -629,6 +914,50 @@ mod tests {
         });
         assert_eq!(together, alone, "the same results side by side");
         assert_eq!(cpu_peak(), 1, "never two CPU batches at once");
+    }
+
+    // The node froze at a block whose single attempt waited for hours behind a list's commitment on the CPU engine. A
+    // short call now gets the gate between the long call's chunks: it finishes well before the long call does. Long
+    // summing calls hold at most CPU_SUM_SLOTS sums at once (memory), and short calls never wait for a slot.
+    #[test]
+    fn a_short_cpu_call_is_not_starved_by_a_long_one() {
+        use std::time::Instant;
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let st = Arc::new(st);
+        let long_items = items(&ds, 0, 200);
+        let short_item = items(&ds, 1, 1);
+        let (long_done, short_done) = std::thread::scope(|sc| {
+            let long = sc.spawn(|| {
+                let mut sum = GradSum::new(&profile);
+                ReferenceEngine
+                    .add_to_sum(&st, &wid, &long_items, 1, Bind { level: 0, sum: &empty }, &mut sum)
+                    .unwrap();
+                Instant::now()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let short = sc.spawn(|| {
+                ReferenceEngine.tickets(&st, &wid, &short_item, Bind { level: 0, sum: &empty }).unwrap();
+                Instant::now()
+            });
+            (long.join().unwrap(), short.join().unwrap())
+        });
+        assert!(short_done < long_done, "the one-attempt call finished before the 200-attempt call");
+        // Six long summing calls side by side: at most CPU_SUM_SLOTS hold a sum at once.
+        std::thread::scope(|sc| {
+            for _ in 0..6 {
+                let (st, ds, empty, profile) = (&st, &ds, &empty, &profile);
+                sc.spawn(move || {
+                    let mut sum = GradSum::new(profile);
+                    ReferenceEngine
+                        .add_to_sum(st, &wid, &items(ds, 0, 16), 1, Bind { level: 0, sum: empty }, &mut sum)
+                        .unwrap();
+                });
+            }
+        });
+        assert!(sum_peak() <= CPU_SUM_SLOTS, "at most {CPU_SUM_SLOTS} long sums at once, saw {}", sum_peak());
+        assert_eq!(cpu_peak(), 1, "the CPU gate still runs one chunk at a time");
     }
 
     // the node rules, the exactness rules: a resident sum that held attempts of both lanes, reconciled with a list of
