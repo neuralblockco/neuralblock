@@ -472,8 +472,9 @@ impl Seeds {
         let id: [u8; 32] = rest[..32].try_into().map_err(|_| bad())?;
         let n = rest[32] as usize;
         let mut at = 33;
-        let mut urls = Vec::with_capacity(n.min(8));
-        for _ in 0..n.min(8) {
+        // Every URL the encoder writes (up to 32): reading only 8 refused any file of more than 8 parts.
+        let mut urls = Vec::with_capacity(n.min(32));
+        for _ in 0..n.min(32) {
             let len = *rest.get(at).ok_or_else(bad)? as usize;
             let text = rest.get(at + 1..at + 1 + len).ok_or_else(bad)?;
             urls.push(String::from_utf8(text.to_vec()).map_err(|_| bad())?);
