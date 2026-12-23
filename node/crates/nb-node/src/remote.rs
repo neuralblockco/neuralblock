@@ -10,7 +10,12 @@
 //! again after a dropped session, and is retried until an answer passes its checks, unless the CPU fallback is on (the
 //! default): then a call the remote verifiers cannot answer is checked on the CPU reference engine with exactly the
 //! same result, so the node keeps following the heaviest chain while they are unavailable, and the next call tries
-//! them first again. The remote verifiers are this node's GPU, so `--remote-replay` excludes `--gpu`.
+//! them first again. A dropped session or a service without GPU verifiers is not such a case at once: the service
+//! says how many verifiers it has (`MSG_VERIFY_READY`, when the link comes up and when the count changes), and calls
+//! wait for the link and a verifier to be back until `LINK_GRACE` after they went away (a restart of the service, a
+//! miner reconnecting) before the CPU takes them: a CPU sum of a full round takes hours on a small server, the wait
+//! seconds. Away for longer, or never there, a call goes to the CPU at once. A CPU sum standing in for them stops as
+//! soon as they are back (`Evaluator::back`), and the sum goes to them again. The remote verifiers are this node's GPU, so `--remote-replay` excludes `--gpu`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -33,6 +38,12 @@ const ANSWERED: &str = "remote replay: answered: ";
 
 /// Between tries of a call, and while no verification session is attached.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long a call waits for the verification link and a GPU verifier to be back before the CPU fallback takes it.
+pub const LINK_GRACE: Duration = Duration::from_secs(120);
+/// The error of a call whose session closed while it waited for the answer.
+const CLOSED: &str = "remote replay: the verification session closed";
+/// The error of a call sent while no verification session is attached.
+const NO_SESSION: &str = "remote replay: no verification session";
 
 /// A call's answer: the reply and the packed sum received before it.
 type Answer = (VReply, Vec<u8>);
@@ -57,6 +68,14 @@ pub struct RemoteReplay {
     /// Calls that went to the CPU fallback (tests and status).
     fell_back: std::sync::atomic::AtomicU64,
     endpoint: Mutex<Option<(u64, MinerWriter)>>,
+    /// GPU verifiers the service says it has (`MSG_VERIFY_READY`): `None` before its first count (a service that
+    /// sends none counts as ready while attached), `Some(0)` while no session is attached.
+    ready: Mutex<Option<u32>>,
+    /// Signalled when the session or the count changes (`wait_usable`).
+    ready_cv: std::sync::Condvar,
+    /// When the link or the last verifier went away (`None`: never usable since start): calls wait for them until
+    /// `LINK_GRACE` after it.
+    down_at: Mutex<Option<std::time::Instant>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next: Mutex<u64>,
     /// Calls answered without an error (tests and status).
@@ -92,7 +111,47 @@ impl RemoteReplay {
     /// The verification session `session` can run calls (it sent `MSG_VERIFY_OK`).
     pub fn attach(&self, session: u64, writer: MinerWriter) {
         *self.endpoint.lock().expect("remote lock") = Some((session, writer));
+        *self.ready.lock().expect("remote lock") = None;
+        self.ready_cv.notify_all();
         crate::node::trace_work(&format!("remote replay: verification session {session} attached"));
+    }
+
+    /// The service's `MSG_VERIFY_READY`: it has `count` GPU verifiers now.
+    pub fn set_ready(&self, session: u64, count: u32) {
+        if !self.endpoint.lock().expect("remote lock").as_ref().is_some_and(|(s, _)| *s == session) {
+            return;
+        }
+        let old = self.ready.lock().expect("remote lock").replace(count);
+        if count == 0 && old != Some(0) {
+            *self.down_at.lock().expect("remote lock") = Some(std::time::Instant::now());
+        }
+        self.ready_cv.notify_all();
+        if old != Some(count) {
+            crate::node::trace_work(&format!("remote replay: {count} GPU verifier(s) ready"));
+        }
+    }
+
+    /// Whether calls can go to GPU verifiers now: a session is attached and its service has not said it has none.
+    pub fn usable(&self) -> bool {
+        self.attached() && *self.ready.lock().expect("remote lock") != Some(0)
+    }
+
+    /// Waits until `usable`, at most until `deadline`; whether it is.
+    fn wait_usable(&self, deadline: std::time::Instant) -> bool {
+        let mut ready = self.ready.lock().expect("remote lock");
+        loop {
+            if self.attached() && *ready != Some(0) {
+                return true;
+            }
+            if nb_pow::neuralhash::eval::cancelled() {
+                return false;
+            }
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            // Woken by attach / detach / a count; at most every RETRY to see a session attached meanwhile.
+            ready = self.ready_cv.wait_timeout(ready, left.min(RETRY)).expect("remote lock").0;
+        }
     }
 
     /// Session `session` ended: if it was the verification session, every call waiting on it fails now.
@@ -101,6 +160,10 @@ impl RemoteReplay {
         if e.as_ref().is_some_and(|(s, _)| *s == session) {
             *e = None;
             self.pending.lock().expect("remote lock").clear();
+            drop(e);
+            *self.ready.lock().expect("remote lock") = Some(0);
+            *self.down_at.lock().expect("remote lock") = Some(std::time::Instant::now());
+            self.ready_cv.notify_all();
         }
     }
 
@@ -153,7 +216,13 @@ impl RemoteReplay {
     ) -> Result<(Vec<Outcome>, Option<GradSum>), EvalError> {
         let mut tries = 0u64;
         let mut needs = 0u64;
+        // Set at the first failure for want of the link or a verifier: when the wait for them ends (`None`: no wait).
+        let mut grace: Option<Option<std::time::Instant>> = None;
         loop {
+            // Work no longer wanted (a commitment for a tip that is gone): stop.
+            if nb_pow::neuralhash::eval::cancelled() {
+                return Err(EvalError(nb_pow::neuralhash::eval::CANCELLED.into()));
+            }
             let r = self
                 .try_once(kind, sign, round, state, weights_id, items, bind)
                 .and_then(|(out, bytes)| Ok((out, want_sum.then(|| Self::sum_of(state, &bytes)).transpose()?)));
@@ -176,6 +245,27 @@ impl RemoteReplay {
                         e.0.starts_with(ANSWERED) && nb_work::verify::parse_need(&e.0[ANSWERED.len()..]).is_some();
                     if need {
                         needs += 1;
+                    }
+                    // No link, a link that closed, or a service without GPU verifiers: wait for them to be back (a
+                    // restart of the service, a miner reconnecting) rather than check on the CPU at once.
+                    if !stall
+                        && !need
+                        && Self::link_down(&e.0)
+                        && let Some(until) = *grace.get_or_insert_with(|| self.grace_end())
+                    {
+                        if tries == 1 {
+                            crate::node::trace_work(&format!(
+                                "remote replay: {}: waiting up to {} s for a GPU verifier",
+                                e.0,
+                                LINK_GRACE.as_secs()
+                            ));
+                        }
+                        if self.wait_usable(until) {
+                            // Back (or a count of at least one): give a service that was just restarted its verifiers'
+                            // reconnection before the call goes out again.
+                            std::thread::sleep(RETRY);
+                            continue;
+                        }
                     }
                     if !stall && (!need || needs >= NEED_TRIES) {
                         self.fell_back.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -211,7 +301,7 @@ impl RemoteReplay {
             .expect("remote lock")
             .as_ref()
             .map(|(_, w)| w.clone())
-            .ok_or_else(|| EvalError("remote replay: no verification session".into()))?;
+            .ok_or_else(|| EvalError(NO_SESSION.into()))?;
         let id = {
             let mut n = self.next.lock().expect("remote lock");
             *n += 1;
@@ -237,9 +327,13 @@ impl RemoteReplay {
             self.pending.lock().expect("remote lock").remove(&id);
             return Err(e);
         }
-        let (reply, sum) = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
+        let (reply, sum) = rx.recv_timeout(CALL_TIMEOUT).map_err(|e| {
             self.pending.lock().expect("remote lock").remove(&id);
-            EvalError("remote replay: no answer in time".into())
+            match e {
+                // `detach` dropped the waiting call: the link closed (a restart of the service).
+                std::sync::mpsc::RecvTimeoutError::Disconnected => EvalError(CLOSED.into()),
+                std::sync::mpsc::RecvTimeoutError::Timeout => EvalError("remote replay: no answer in time".into()),
+            }
         })?;
         if let Some(why) = reply.error {
             // The verifier lacks the call's model or sum: send it the frames; the retry then runs.
@@ -269,6 +363,20 @@ impl RemoteReplay {
         }
         let outcomes = reply.outcomes.into_iter().map(|(ticket, hmax)| Outcome { ticket, hmax }).collect();
         Ok((outcomes, sum))
+    }
+
+    /// Until when calls wait for the link and a verifier: `LINK_GRACE` after they went away; `None` when they were
+    /// never there or that time has passed (the CPU takes calls at once).
+    fn grace_end(&self) -> Option<std::time::Instant> {
+        let end = (*self.down_at.lock().expect("remote lock"))? + LINK_GRACE;
+        (end > std::time::Instant::now()).then_some(end)
+    }
+
+    /// Whether a call's error is for want of the link or a GPU verifier (not an answer about the call itself).
+    fn link_down(e: &str) -> bool {
+        e.starts_with(NO_SESSION)
+            || e.starts_with(CLOSED)
+            || (e.starts_with(ANSWERED) && (e.contains("(0 GPU miners)") || e.contains("no GPU verifier")))
     }
 
     fn sum_of(state: &State, bytes: &[u8]) -> Result<GradSum, EvalError> {
@@ -338,6 +446,14 @@ impl Evaluator for RemoteReplay {
     /// an error so the chain checks it on the reference engine; the backend itself is never taken out of service.
     fn in_service(&self) -> bool {
         true
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn back(&self) -> bool {
+        self.usable()
     }
 
     fn report_mismatch(&self, why: &str) {
@@ -450,5 +566,124 @@ impl Evaluator for Tiebreak {
 
     fn is_reference(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn writer() -> MinerWriter {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        Arc::new(Mutex::new(s))
+    }
+
+    #[test]
+    fn calls_wait_for_verifiers_that_went_away_and_never_for_ones_that_were_never_there() {
+        // Never attached: no grace, the CPU takes calls at once.
+        let r = RemoteReplay::default();
+        assert!(!r.usable());
+        assert_eq!(r.grace_end(), None, "never there: no wait");
+
+        // Attached and ready, then the service restarts (the session closes): calls wait for it.
+        r.attach(1, writer());
+        r.set_ready(1, 1);
+        assert!(r.usable());
+        r.detach(1);
+        assert!(!r.usable());
+        let end = r.grace_end().expect("went away just now: calls wait");
+        assert!(end > std::time::Instant::now() + LINK_GRACE - Duration::from_secs(5));
+
+        // The service is back with no verifier yet, then one reconnects: the waiting call goes on.
+        let r = Arc::new(r);
+        let r2 = r.clone();
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            r2.attach(2, writer());
+            r2.set_ready(2, 0);
+            std::thread::sleep(Duration::from_millis(300));
+            r2.set_ready(2, 1);
+        });
+        let t = std::time::Instant::now();
+        assert!(r.wait_usable(end), "the verifier came back within the grace");
+        assert!(t.elapsed() >= Duration::from_millis(550), "a service without verifiers is not usable");
+        back.join().unwrap();
+        assert!(r.back(), "a CPU sum standing in stops now");
+
+        // A count of zero for longer than the grace: calls go to the CPU at once again.
+        r.set_ready(2, 0);
+        *r.down_at.lock().unwrap() = Some(std::time::Instant::now() - LINK_GRACE - Duration::from_secs(1));
+        assert_eq!(r.grace_end(), None, "away for longer than the grace: no wait");
+        assert!(!r.wait_usable(std::time::Instant::now() + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn a_count_from_another_session_is_ignored() {
+        // Only the verification session speaks for the verifiers: a miner's session sending VerifyReady (a spoof that
+        // would make the node wait for verifiers that do not exist, or skip the wait) changes nothing.
+        let r = RemoteReplay::default();
+        r.attach(7, writer());
+        r.set_ready(7, 0);
+        assert!(!r.usable());
+        r.set_ready(8, 5);
+        assert!(!r.usable(), "a count from session 8 is not the verification session's");
+        r.set_ready(7, 1);
+        assert!(r.usable());
+        r.set_ready(8, 0);
+        assert!(r.usable(), "nor can another session take the verifiers away");
+    }
+
+    #[test]
+    fn the_link_state_never_deadlocks_under_concurrent_changes() {
+        // attach / detach / counts / waits from many threads at once, as a remote replay service restarting while calls wait: every
+        // thread finishes (the locks are always taken endpoint before ready, never held across a wait on the other).
+        let r = Arc::new(RemoteReplay::default());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = writer();
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let (r, stop, w) = (r.clone(), stop.clone(), w.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let session = t * 1_000_000 + i;
+                    r.attach(session, w.clone());
+                    r.set_ready(session, (i % 3) as u32);
+                    let _ = r.usable();
+                    r.detach(session);
+                    i += 1;
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let (r, stop) = (r.clone(), stop.clone());
+            handles.push(std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = r.wait_usable(std::time::Instant::now() + Duration::from_millis(20));
+                    let _ = r.grace_end();
+                    let _ = r.back();
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        for h in handles {
+            while !h.is_finished() {
+                assert!(std::time::Instant::now() < deadline, "a thread is stuck: a lock cycle");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_error_is_told_apart_from_an_answer_about_the_call() {
+        assert!(RemoteReplay::link_down(NO_SESSION));
+        assert!(RemoteReplay::link_down(CLOSED));
+        assert!(RemoteReplay::link_down(&format!("{ANSWERED}call 11 not answered in 240s (0 GPU miners)")));
+        assert!(!RemoteReplay::link_down(&format!("{ANSWERED}need 1 00")));
+        assert!(!RemoteReplay::link_down("remote replay: no answer in time"));
     }
 }

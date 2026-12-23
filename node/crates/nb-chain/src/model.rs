@@ -945,6 +945,29 @@ impl ChainParams {
     /// not hold and the records it holds that are not listed are replayed); it equals a from-scratch replay of the
     /// list. Without one (`round` is `None` for the replays of reorganisations, starts and side branches from
     /// checkpoints, rule 3 of §8.5), or when the evaluator holds no sum of that round, the whole list is replayed.
+    /// A sum on the node's engine, else on the CPU reference engine. When the engine was unavailable (remote verifiers
+    /// away), the CPU sum stops as soon as it is back and the sum goes to it again (a few times at most). A sum stopped
+    /// because its work is no longer wanted (`nb_pow::neuralhash::eval::set_cancel`) is `Unavailable`: not checked, never
+    /// a fault of the block.
+    fn sum_on_best(&self, run: &SumRun<'_>) -> Result<(GradSum, Vec<Outcome>), ProofError> {
+        for _ in 0..4 {
+            if let Ok(x) = run(self.evaluator()) {
+                return Ok(x);
+            }
+            let r = match self.evaluator.as_ref().filter(|e| !e.back()) {
+                Some(ev) => nb_pow::neuralhash::eval::with_preempt(ev.clone(), || run(&ReferenceEngine)),
+                None => run(&ReferenceEngine),
+            };
+            match r {
+                Ok(x) => return Ok(x),
+                Err(()) if nb_pow::neuralhash::eval::cancelled() => break,
+                // Preempted: the engine is back; the next try sends the sum to it.
+                Err(()) => {}
+            }
+        }
+        Err(ProofError::Unavailable("the gradient sum was not computed (cancelled or no engine)"))
+    }
+
     fn sum_shares(
         &self,
         check: bool,
@@ -973,7 +996,7 @@ impl ChainParams {
         });
         let (sum, out) = match resident {
             Some(x) => x,
-            None => run(self.evaluator()).or_else(|_| run(&ReferenceEngine)).expect("the reference evaluates"),
+            None => self.sum_on_best(&run)?,
         };
         if check {
             for ((_, t, r), o) in keyed.iter().zip(&out) {
@@ -1078,3 +1101,6 @@ pub const COMMIT_VERSION: u8 = 1;
 /// How far above the input state's `res_e` a ledger node looks for the stepped model's `res_e` (node policy: a step
 /// raises it by at most `bitlen(hmax − 1) − 28 ≤ 35`, a stack by 2 more).
 const LEDGER_RES_E_SPAN: i32 = 40;
+
+/// A sum of a list on an engine (`sum_on_best`): the sum and the outcomes, or `()` when the engine failed.
+type SumRun<'a> = dyn Fn(&dyn Evaluator) -> Result<(GradSum, Vec<Outcome>), ()> + 'a;

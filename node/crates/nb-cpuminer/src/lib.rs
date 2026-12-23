@@ -1,7 +1,7 @@
 // Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
 //! CPU miner client of the work service.
 //!
-//! The node sends the model of a job on the model channel (once per weights id: `MODEL_BEGIN`, `MODEL_CHUNK`s,
+//! The node sends the model of a job on the model channel (once per weights id: `MODEL_BEGIN`, `MODEL_ZCHUNK`s,
 //! `MODEL_END`), then the job, and a new job whenever the best block changes. An attempt is one nonce of the job's
 //! header with this miner's extranonce and the job's `time_start`: `key = attempt_key(header)` and
 //! `ticket = NeuralHash(model, lane file, key)`. A ticket that meets the share target
@@ -77,11 +77,12 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// What a miner prints when the node ends the connection. A node without `--miner-lock` closes it before the
-    /// first job, so a miner that never received one was refused.
+    /// What a miner prints when the connection ends. Ended before the first job: a node without `--miner-lock`, a
+    /// pool restarting, or a model download that failed (the trace says which).
     pub fn disconnect_message(&self) -> &'static str {
         if self.jobs.load(Ordering::Relaxed) == 0 {
-            "the node refused the miner: start nb-node with --miner-lock (the lock printed by `nb-wallet lock`)"
+            "the connection closed before the first job: a node gives work only with --miner-lock (the lock printed \
+             by `nb-wallet lock`); a pool may be restarting or the model download failed (NB_TRACE_WORK=1 shows why)"
         } else {
             "the node closed the connection"
         }
@@ -472,10 +473,13 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                 Ok(FrameOut::Message { msg_type, payload, consumed }) => {
                     match msg_type {
                         t if ModelChannel::carries(t) => {
-                            // New weights or a new sum mean the tip moved: the current job's parent is no longer the
-                            // tip, so a block found on it could only be a side block (or reorg the node's own tip).
-                            // Stop it now, not when the transfer ends, which takes seconds at full size.
-                            if matches!(t, MSG_MODEL_BEGIN | MSG_BIND_BEGIN | MSG_DELTA_BEGIN) {
+                            // New weights mean the tip moved: the current job's parent is no longer the tip, so a
+                            // block found on it could only be a side block. Stop it now, not when the transfer ends.
+                            // A new bound sum alone does not: on the same tip the current job's attempts are still
+                            // shares of the same round and a block found on it is valid, so the device keeps mining
+                            // while the sum arrives and is unpacked on the CPU, and the new job replaces it when ready
+                            // (stopping here idled the device 10-20 s for every bound sum).
+                            if matches!(t, MSG_MODEL_BEGIN | MSG_DELTA_BEGIN) {
                                 retire(shared);
                             }
                             match channel.take(t, payload) {
@@ -502,11 +506,15 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                             }
                         }
                         MSG_SEEDS => {
-                            retire(shared);
                             let Ok(s) = Seeds::decode(payload) else {
                                 trace_work("session ends: a seeds frame that does not decode");
                                 return;
                             };
+                            // As for the frames: only new weights stop the current job; a bound sum is downloaded while
+                            // the device keeps mining.
+                            if s.kind == SEED_MODEL {
+                                retire(shared);
+                            }
                             let have = if s.kind == SEED_MODEL {
                                 channel.model(&s.id).is_some()
                             } else {
@@ -725,22 +733,57 @@ enum Got {
 const PART_MAX: u64 = 256 << 20;
 const FILE_MAX: usize = 4 << 30;
 
-/// Downloads the parts of `s` in order (http or https, 120 s each) and assembles them: the result is used only when it
-/// is the announced model or bound sum (the assemblers check the weights id and the root), so a wrong or tampered file
-/// is refused, never mined on.
+/// Downloads the parts of `s` in order (http or https) and assembles them: the result is used only when it is the
+/// announced model or bound sum (the assemblers check the weights id and the root), so a wrong or tampered file is
+/// refused, never mined on. A part fails only when no data comes for `STALL` (however long a slow link takes for the
+/// whole part: a total limit of 120 s per part made a 254 MB model impossible to fetch below about 17 Mbit/s, and the
+/// miner then never started), and each part is tried `PART_TRIES` times.
 fn download(s: &Seeds) -> Result<Got, String> {
     if s.urls.is_empty() {
         return Err("no URL".into());
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+    if let Some(url) = s.urls.iter().find(|u| !(u.starts_with("https://") || u.starts_with("http://"))) {
+        return Err(format!("not an http(s) URL: {url}"));
+    }
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(STALL).build();
+    let n = s.urls.len();
+    // Every part at once, each on its own thread (a few parts of 64 MB): the file arrives in the time of its slowest
+    // part, and the device keeps mining meanwhile.
+    let parts: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = s
+            .urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| {
+                let agent = agent.clone();
+                scope.spawn(move || {
+                    let mut last = String::new();
+                    for attempt in 1..=PART_TRIES {
+                        let fetched = agent.get(url).call().map_err(|e| format!("{url}: {e}")).and_then(|resp| {
+                            let mut part = Vec::new();
+                            resp.into_reader()
+                                .take(PART_MAX + 1)
+                                .read_to_end(&mut part)
+                                .map(|_| part)
+                                .map_err(|e| format!("{url}: {e}"))
+                        });
+                        match fetched {
+                            Ok(part) => return Ok(part),
+                            Err(e) => {
+                                trace_work(&format!("part {} of {n}: try {attempt} failed ({e})", i + 1));
+                                last = e;
+                            }
+                        }
+                    }
+                    Err(last)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a download thread failed".into()))).collect()
+    });
     let mut raw: Vec<u8> = Vec::new();
-    for url in &s.urls {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(format!("not an http(s) URL: {url}"));
-        }
-        let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
-        let mut part = Vec::new();
-        resp.into_reader().take(PART_MAX + 1).read_to_end(&mut part).map_err(|e| format!("{url}: {e}"))?;
+    for (url, part) in s.urls.iter().zip(parts) {
+        let part = part?;
         if part.len() as u64 > PART_MAX || raw.len() + part.len() > FILE_MAX {
             return Err(format!("{url}: larger than a part may be"));
         }
@@ -748,6 +791,11 @@ fn download(s: &Seeds) -> Result<Got, String> {
     }
     assemble(&raw, s.kind, &s.id)
 }
+
+/// A download part fails when no data comes for this long.
+const STALL: Duration = Duration::from_secs(60);
+/// Tries of each part before the miner asks the pool for the frames instead.
+const PART_TRIES: u32 = 3;
 
 /// The model or bound sum in `raw` (`MSG_MODEL_*` or `MSG_BIND_*` frames), when it is exactly the one with `id`.
 fn assemble(raw: &[u8], kind: u8, id: &[u8; 32]) -> Result<Got, String> {
@@ -764,6 +812,7 @@ fn assemble(raw: &[u8], kind: u8, id: &[u8; 32]) -> Result<Got, String> {
         let done = match (kind, msg_type) {
             (SEED_MODEL, MSG_MODEL_BEGIN) => asm.begin(payload).map(|_| None),
             (SEED_MODEL, MSG_MODEL_CHUNK) => asm.chunk(payload).map(|_| None),
+            (SEED_MODEL, frames::MSG_MODEL_ZCHUNK) => asm.zchunk(payload).map(|_| None),
             (SEED_MODEL, MSG_MODEL_END) => asm.end(payload).map(|(i, st)| Some(Got::Model(i, st))),
             (SEED_BIND, MSG_BIND_BEGIN) => basm.begin(payload).map(|_| None),
             (SEED_BIND, MSG_BIND_CHUNK) => basm.chunk(payload).map(|_| None),

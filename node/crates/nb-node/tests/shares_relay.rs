@@ -62,6 +62,7 @@ fn work_of(node: &Node, id: u64) -> (Mined, Job) {
         match msg_type {
             MSG_MODEL_BEGIN => asm.begin(payload).unwrap(),
             MSG_MODEL_CHUNK => asm.chunk(payload).unwrap(),
+            nb_work::frames::MSG_MODEL_ZCHUNK => asm.zchunk(payload).unwrap(),
             MSG_MODEL_END => model = Some(asm.end(payload).unwrap().1),
             MSG_BIND_BEGIN => basm.begin(payload).unwrap(),
             MSG_BIND_CHUNK => basm.chunk(payload).unwrap(),

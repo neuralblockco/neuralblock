@@ -46,6 +46,20 @@ pub const MSG_VCALL: u8 = 28;
 pub const MSG_VSUM: u8 = 29;
 /// The answer to a call: see [`VReply`].
 pub const MSG_VREPLY: u8 = 30;
+/// Pool to node on the verification link: how many GPU verifiers can run calls now (payload: count, u32 LE). Sent when
+/// the link comes up and whenever the count changes, so a node whose link dropped (a pool restart) or whose verifiers
+/// left waits for them to be back instead of checking on the CPU.
+pub const MSG_VERIFY_READY: u8 = 31;
+
+/// The payload of `MSG_VERIFY_READY`.
+pub fn ready_payload(count: u32) -> [u8; 4] {
+    count.to_le_bytes()
+}
+
+/// The count of a `MSG_VERIFY_READY` payload.
+pub fn parse_ready(payload: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(payload.get(..4)?.try_into().ok()?))
+}
 
 /// Share keys per call at most (66 bytes each: a call stays well under the 2 MiB frame limit).
 pub const MAX_CALL_ITEMS: usize = 16_384;

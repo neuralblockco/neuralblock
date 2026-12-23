@@ -70,6 +70,18 @@ pub trait Evaluator: Send + Sync {
         Ok(())
     }
 
+    /// Whether calls would go to this backend's own engine now after it was unavailable (remote verifiers attached and
+    /// ready again): a CPU sum standing in for it stops (`with_preempt`).
+    fn back(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend runs its calls on remote verifiers that attach after the node starts (a node then checks
+    /// its stored blocks once they are there, not on the CPU while it opens).
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Whether this backend is the reference itself (its refusals need no confirmation).
     fn is_reference(&self) -> bool {
         false
@@ -591,6 +603,55 @@ pub fn cpu_peak() -> usize {
     CPU_PEAK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+thread_local! {
+    /// The cancel token of the work this thread runs (`set_cancel`).
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a call whose work was cancelled (`set_cancel`).
+pub const CANCELLED: &str = "cancelled: the work is no longer wanted";
+
+/// Sets the cancel token of the calls this thread makes from now on (`None`: none). When the token is set, the CPU
+/// engine stops at its next chunk and a remote call stops waiting, each with the error `CANCELLED`: a node computing a
+/// training commitment for a tip that is gone stops, and the current tip's starts at once.
+pub fn set_cancel(token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = token);
+}
+
+/// Whether this thread's work was cancelled.
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+thread_local! {
+    /// While the CPU engine runs a sum in place of a faster engine that was unavailable: says when it is back.
+    static PREEMPT: std::cell::RefCell<Option<std::sync::Arc<dyn Evaluator>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a CPU sum stopped because the faster engine it stood in for is back (`with_preempt`).
+pub const PREEMPTED: &str = "preempted: the faster engine is back";
+
+/// Runs `run` (a CPU sum standing in for `faster`) so that it stops at its next chunk with `PREEMPTED` once
+/// `faster.back()`: a node whose remote verifiers were away (a restart of their service) sends the sum to them again instead of
+/// finishing it on the CPU (hours for a full round on a small server).
+pub fn with_preempt<T>(faster: std::sync::Arc<dyn Evaluator>, run: impl FnOnce() -> T) -> T {
+    PREEMPT.with(|p| *p.borrow_mut() = Some(faster));
+    let out = run();
+    PREEMPT.with(|p| *p.borrow_mut() = None);
+    out
+}
+
+fn check_cancel() -> Result<(), EvalError> {
+    if cancelled() {
+        return Err(EvalError(CANCELLED.into()));
+    }
+    if PREEMPT.with(|p| p.borrow().as_ref().is_some_and(|f| f.back())) {
+        return Err(EvalError(PREEMPTED.into()));
+    }
+    Ok(())
+}
+
 /// Attempts a call runs per turn of the CPU gate. A long call (a list's commitment: thousands of attempts, hours on a
 /// small server's CPU) gives the gate up between chunks, so a short call (a block's own attempt) waits seconds, not
 /// hours (a testnet node froze at a block whose single attempt waited behind such a list).
@@ -670,6 +731,7 @@ impl Evaluator for ReferenceEngine {
         let mut part = GradSum::new(state.profile());
         let mut out = Vec::with_capacity(items.len());
         for chunk in items.chunks(CPU_CHUNK) {
+            check_cancel()?;
             let _turn = CpuTurn::take();
             for it in chunk {
                 let a = ReferenceEngine::attempt(state, it, bind);
@@ -958,6 +1020,61 @@ mod tests {
         });
         assert!(sum_peak() <= CPU_SUM_SLOTS, "at most {CPU_SUM_SLOTS} long sums at once, saw {}", sum_peak());
         assert_eq!(cpu_peak(), 1, "the CPU gate still runs one chunk at a time");
+    }
+
+    /// An engine that says it is back (the remote verifiers a CPU sum stood in for).
+    struct Back(std::sync::atomic::AtomicBool);
+
+    impl Evaluator for Back {
+        fn tickets(&self, _: &State, _: &[u8; 32], _: &[Item], _: Bind) -> Result<Vec<Outcome>, EvalError> {
+            Err(EvalError("unused".into()))
+        }
+        fn add_to_sum(
+            &self,
+            _: &State,
+            _: &[u8; 32],
+            _: &[Item],
+            _: i8,
+            _: Bind,
+            _: &mut GradSum,
+        ) -> Result<Vec<Outcome>, EvalError> {
+            Err(EvalError("unused".into()))
+        }
+        fn back(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_cpu_sum_stops_when_cancelled_or_when_the_engine_it_stands_in_for_is_back() {
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let list = items(&ds, 0, 64);
+        let sum_of = |st: &State| {
+            let mut sum = GradSum::new(&profile);
+            ReferenceEngine.add_to_sum(st, &wid, &list, 1, Bind { level: 0, sum: &empty }, &mut sum).map(|_| sum)
+        };
+        // Cancelled (a commitment for a tip that is gone): it stops with CANCELLED, before the first chunk.
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        set_cancel(Some(token.clone()));
+        let t = std::time::Instant::now();
+        assert_eq!(sum_of(&st).err().map(|e| e.0).as_deref(), Some(CANCELLED));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "stopped at once");
+        token.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(sum_of(&st).is_ok(), "a token not set does not stop it");
+        set_cancel(None);
+        // Standing in for an engine that is back (remote verifiers again): it stops with PREEMPTED.
+        let faster = Arc::new(Back(std::sync::atomic::AtomicBool::new(true)));
+        let r = with_preempt(faster.clone(), || sum_of(&st));
+        assert_eq!(r.err().map(|e| e.0).as_deref(), Some(PREEMPTED));
+        // Still away: the CPU sum completes, and equals one run without it.
+        faster.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        let a = with_preempt(faster, || sum_of(&st)).unwrap();
+        let b = sum_of(&st).unwrap();
+        assert_eq!(a.count(), b.count());
+        // The setting ends with the call: the next sum on this thread is not preempted.
+        assert!(sum_of(&st).is_ok());
     }
 
     // the node rules, the exactness rules: a resident sum that held attempts of both lanes, reconciled with a list of

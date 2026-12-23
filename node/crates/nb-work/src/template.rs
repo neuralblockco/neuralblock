@@ -197,8 +197,8 @@ pub struct Work {
     pub inline_commit: Option<usize>,
 }
 
-/// A kept training commitment: (tip id, share root) and the coinbase prefix.
-type KeptCommitment = (([u8; 32], [u8; 32]), Vec<u8>);
+/// A kept training commitment: (tip id, share root), the coinbase prefix and the list it commits to.
+type KeptCommitment = (([u8; 32], [u8; 32]), Vec<u8>, Vec<ShareRecord>);
 
 /// Share lists up to this long have their commitment computed inline (a few attempts); longer ones off the node lock,
 /// the jobs listing no share meanwhile.
@@ -368,11 +368,23 @@ impl Work {
                 p
             }
             None if min.kmin > 0 => {
-                // A list without it would be below the minimum: no job until its commitment is computed (off the
-                // lock by the caller; seconds with the round's running sum), then a job that lists it.
                 let n = shares.len();
-                self.wanted = Some((tip_id, shares));
-                return Err(format!("waiting for the commitment of {n} listed shares (the minimum is {})", min.kmin));
+                match self.covered_commitment(&tip_id, &shares, min.kmin) {
+                    // An earlier commitment covers the minimum: list its shares now, the full list's comes next.
+                    Some((p, listed)) => {
+                        self.wanted = Some((tip_id, std::mem::replace(&mut shares, listed)));
+                        p
+                    }
+                    // A list without it would be below the minimum: no job until its commitment is computed (off the
+                    // lock by the caller; seconds with the round's running sum), then a job that lists it.
+                    None => {
+                        self.wanted = Some((tip_id, shares));
+                        return Err(format!(
+                            "waiting for the commitment of {n} listed shares (the minimum is {})",
+                            min.kmin
+                        ));
+                    }
+                }
             }
             None => {
                 // Computed off the lock by the caller; this job lists no share meanwhile.
@@ -479,11 +491,13 @@ impl Work {
         Ok(id)
     }
 
-    /// A job on a sibling of the tip (a child of the tip's parent) with the tip's own share list and commitment, for when
-    /// the tip's round holds too few shares for any child (the node rules, minimum share list). A sibling has the tip's
-    /// parent, height and model, so the tip's commitment is the sibling's too (`model_root` of the parent, tag 1 of the
-    /// same step on the same list, tag 2 of its sum, tag 3 of the same history). Its attempts are shares of that same
-    /// round, so mining it keeps adding to the round; it carries no transactions (the mempool is on the tip's UTXO set).
+    /// A share-only job on a sibling of the tip (a child of the tip's parent) with the tip's own share list and
+    /// commitment, for when the tip's round holds too few shares for any child (the node rules, minimum share list). A
+    /// sibling has the tip's parent, height and model, so the tip's commitment is the sibling's too (`model_root` of the
+    /// parent, tag 1 of the same step on the same list, tag 2 of its sum, tag 3 of the same history). Its attempts are
+    /// shares of that same round, so mining it fills the round; it carries no transactions (the mempool is on the tip's
+    /// UTXO set). Its block target is zero, so it finds no block: a sibling block would only compete with the tip at
+    /// equal work and be orphaned (each one also cost the miners a new job), while the round fills the same way.
     fn make_sibling_job(
         &mut self,
         state: &ChainState,
@@ -551,7 +565,8 @@ impl Work {
             lane,
             aflags: state.params.bind_flags(h),
             bits,
-            target: target.0,
+            // Share-only: no ticket meets a zero target.
+            target: [0u8; 32],
             share_target: round_target.0,
             coinbase_prefix: bytes_a[..off].to_vec(),
             coinbase_suffix: bytes_a[off + n..].to_vec(),
@@ -572,7 +587,28 @@ impl Work {
     /// The kept commitment of `shares` on the tip `tip`.
     fn commitment(&self, tip: &[u8; 32], shares: &[ShareRecord]) -> Option<Vec<u8>> {
         let key = (*tip, share_root(shares));
-        self.commitments.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())
+        self.commitments.iter().find(|(k, _, _)| *k == key).map(|(_, p, _)| p.clone())
+    }
+
+    /// The newest kept commitment on `tip` of a list of at least `min` shares, all of them in `shares`: when more
+    /// shares arrived while it was computed, a job lists those it covers at once (the larger list is computed for the
+    /// next job), instead of waiting for a commitment that more shares may outrun again.
+    fn covered_commitment(
+        &self,
+        tip: &[u8; 32],
+        shares: &[ShareRecord],
+        min: usize,
+    ) -> Option<(Vec<u8>, Vec<ShareRecord>)> {
+        if min == 0 {
+            return None;
+        }
+        let have: BTreeSet<&ShareRecord> = shares.iter().collect();
+        self.commitments
+            .iter()
+            .rev()
+            .filter(|((t, _), _, list)| t == tip && list.len() >= min)
+            .find(|(_, _, list)| list.iter().all(|r| have.contains(r)))
+            .map(|(_, p, list)| (p.clone(), list.clone()))
     }
 
     /// Whether the commitment of `shares` on `tip` is kept (the node computes a missing one off its lock first).
@@ -583,8 +619,8 @@ impl Work {
     /// Keeps the commitment `prefix` of `shares` on the tip `tip` (the newest `KEPT_COMMITMENTS`).
     pub fn put_commitment(&mut self, tip: [u8; 32], shares: &[ShareRecord], prefix: Vec<u8>) {
         let key = (tip, share_root(shares));
-        self.commitments.retain(|(k, _)| *k != key);
-        self.commitments.push_back((key, prefix));
+        self.commitments.retain(|(k, _, _)| *k != key);
+        self.commitments.push_back((key, prefix, shares.to_vec()));
         while self.commitments.len() > KEPT_COMMITMENTS {
             self.commitments.pop_front();
         }

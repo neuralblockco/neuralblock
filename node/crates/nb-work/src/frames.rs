@@ -19,8 +19,10 @@ use nb_codec::{Reader, write_varint};
 use nb_pow::neuralhash::bind::{BIND_CHUNK, BoundSum};
 use nb_pow::neuralhash::{Profile, State};
 
-/// Version of the work service protocol in `Hello`.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// Version of the work service protocol in `Hello`. 5: model chunks compressed (`MSG_MODEL_ZCHUNK`) and the verifier
+/// count on the verification link (`MSG_VERIFY_READY`); a node and a pool refuse an older miner, which could not read
+/// them.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Frame types (miner to node: 1, 4, 6; node to miner: 2, 5, 7, 8, 9).
 pub const MSG_HELLO: u8 = 1;
@@ -34,6 +36,11 @@ pub const MSG_SHARE: u8 = 6;
 pub const MSG_MODEL_BEGIN: u8 = 7;
 pub const MSG_MODEL_CHUNK: u8 = 8;
 pub const MSG_MODEL_END: u8 = 9;
+/// A model chunk compressed (`model_frames_into`): same head as `MSG_MODEL_CHUNK`, then the values' low bytes, high
+/// bytes and `u_last` (byte planes), zstd. The whole model goes from 254 to about 170 MB at P6.
+pub const MSG_MODEL_ZCHUNK: u8 = 32;
+/// zstd level of the model chunks (level 1 and 3 give the same size within 0.3% on the weights, 9 within 1%).
+const MODEL_ZSTD_LEVEL: i32 = 1;
 /// The bound sum `Σ*` of the jobs' attempts (1.01 binding), sent whenever the jobs' `bind_root` changes.
 pub const MSG_BIND_BEGIN: u8 = 13;
 pub const MSG_BIND_CHUNK: u8 = 14;
@@ -137,7 +144,8 @@ pub fn parse_frame(buf: &[u8]) -> Result<FrameOut<'_>, FrameError> {
             | MSG_SEEDS
             | MSG_NEED
             | MSG_DELTA_BEGIN..=MSG_DELTA_END
-            | crate::verify::MSG_VERIFY_OK..=crate::verify::MSG_VREPLY
+            | crate::verify::MSG_VERIFY_OK..=crate::verify::MSG_VERIFY_READY
+            | MSG_MODEL_ZCHUNK
     ) {
         return Err(FrameError::BadType(msg_type));
     }
@@ -464,8 +472,9 @@ impl Seeds {
         let id: [u8; 32] = rest[..32].try_into().map_err(|_| bad())?;
         let n = rest[32] as usize;
         let mut at = 33;
-        let mut urls = Vec::with_capacity(n.min(8));
-        for _ in 0..n.min(8) {
+        // Every URL the encoder writes (up to 32): reading only 8 refused any file of more than 8 parts.
+        let mut urls = Vec::with_capacity(n.min(32));
+        for _ in 0..n.min(32) {
             let len = *rest.get(at).ok_or_else(bad)? as usize;
             let text = rest.get(at + 1..at + 1 + len).ok_or_else(bad)?;
             urls.push(String::from_utf8(text.to_vec()).map_err(|_| bad())?);
@@ -549,22 +558,41 @@ pub fn model_frames_into(state: &State, out: &mut Vec<u8>) {
         let len = state.profile().tensors()[i].len();
         size += len.div_ceil(CHUNK_VALUES) * (5 + 32 + 12) + 3 * len;
     }
-    out.reserve(size);
+    // About two thirds of the plain size once compressed.
+    out.reserve(size * 3 / 4);
     frame_into(out, MSG_MODEL_BEGIN, &[&begin]);
-    let mut values: Vec<u8> = Vec::with_capacity(3 * CHUNK_VALUES);
-    for i in 0..n {
-        let u = state.u_last(i);
-        for (c, part) in state.weights(i).chunks(CHUNK_VALUES).enumerate() {
-            let off = c * CHUNK_VALUES;
-            values.clear();
-            for v in part {
-                values.extend_from_slice(&v.to_le_bytes());
-            }
-            values.extend(u[off..off + part.len()].iter().map(|&x| x as u8));
-            let head =
-                [(i as u32).to_le_bytes(), (off as u32).to_le_bytes(), (part.len() as u32).to_le_bytes()].concat();
-            frame_into(out, MSG_MODEL_CHUNK, &[&id, &head, &values]);
-        }
+    // The chunks are compressed on every core, in order.
+    let parts: Vec<(usize, usize, &[i16])> = (0..n)
+        .flat_map(|i| {
+            state.weights(i).chunks(CHUNK_VALUES).enumerate().map(move |(c, part)| (i, c * CHUNK_VALUES, part))
+        })
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
+    let per = parts.len().div_ceil(threads).max(1);
+    let packed: Vec<Vec<u8>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .chunks(per)
+            .map(|group| {
+                scope.spawn(move || {
+                    group
+                        .iter()
+                        .map(|&(i, off, part)| {
+                            let u = &state.u_last(i)[off..off + part.len()];
+                            let mut planes = Vec::with_capacity(3 * part.len());
+                            planes.extend(part.iter().map(|v| v.to_le_bytes()[0]));
+                            planes.extend(part.iter().map(|v| v.to_le_bytes()[1]));
+                            planes.extend(u.iter().map(|&x| x as u8));
+                            zstd::bulk::compress(&planes, MODEL_ZSTD_LEVEL).expect("zstd compresses a buffer in memory")
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("model packing thread")).collect()
+    });
+    for (&(i, off, part), z) in parts.iter().zip(&packed) {
+        let head = [(i as u32).to_le_bytes(), (off as u32).to_le_bytes(), (part.len() as u32).to_le_bytes()].concat();
+        frame_into(out, MSG_MODEL_ZCHUNK, &[&id, &head, z]);
     }
     frame_into(out, MSG_MODEL_END, &[&id]);
 }
@@ -641,16 +669,47 @@ impl ModelAssembler {
         let t = r.read_u32().map_err(shape)? as usize;
         let off = r.read_u32().map_err(shape)? as usize;
         let n = r.read_u32().map_err(shape)? as usize;
-        let w = self.weights.get_mut(t).ok_or(FrameError::BadShape("tensor out of range".into()))?;
-        if off.checked_add(n).is_none_or(|e| e > w.len()) || n > CHUNK_VALUES {
+        if n > CHUNK_VALUES {
             return Err(FrameError::BadShape("chunk out of range".into()));
         }
         let bytes = r.read_exact(2 * n).map_err(shape)?;
         let u = r.read_exact(n).map_err(shape)?;
         r.expect_done().map_err(shape)?;
-        for (k, b) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            w[off + k] = i16::from_le_bytes([b[0], b[1]]);
+        let values: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        self.fill(t, off, &values, u)
+    }
+
+    /// A compressed chunk (`MSG_MODEL_ZCHUNK`).
+    pub fn zchunk(&mut self, p: &[u8]) -> Result<(), FrameError> {
+        let mut r = Reader::new(p);
+        let shape = |e: nb_codec::CodecError| FrameError::BadShape(e.to_string());
+        let id: [u8; 32] = r.read_exact(32).map_err(shape)?.try_into().unwrap();
+        if self.profile.is_none() || id != self.id {
+            return Err(FrameError::BadShape("chunk of a model that was not begun".into()));
         }
+        let t = r.read_u32().map_err(shape)? as usize;
+        let off = r.read_u32().map_err(shape)? as usize;
+        let n = r.read_u32().map_err(shape)? as usize;
+        if n > CHUNK_VALUES {
+            return Err(FrameError::BadShape("chunk out of range".into()));
+        }
+        let z = r.read_exact(p.len() - 44).map_err(shape)?;
+        let planes = zstd::bulk::decompress(z, 3 * n)
+            .ok()
+            .filter(|x| x.len() == 3 * n)
+            .ok_or(FrameError::BadShape("model chunk does not decompress".into()))?;
+        let values: Vec<i16> = (0..n).map(|k| i16::from_le_bytes([planes[k], planes[n + k]])).collect();
+        self.fill(t, off, &values, &planes[2 * n..])
+    }
+
+    /// Puts `values` and `u` of tensor `t` at `off`.
+    fn fill(&mut self, t: usize, off: usize, values: &[i16], u: &[u8]) -> Result<(), FrameError> {
+        let n = values.len();
+        let w = self.weights.get_mut(t).ok_or(FrameError::BadShape("tensor out of range".into()))?;
+        if off.checked_add(n).is_none_or(|e| e > w.len()) || n > CHUNK_VALUES || u.len() != n {
+            return Err(FrameError::BadShape("chunk out of range".into()));
+        }
+        w[off..off + n].copy_from_slice(values);
         for (k, &x) in u.iter().enumerate() {
             let x = x as i8;
             if !(-1..=1).contains(&x) {
@@ -1009,7 +1068,13 @@ impl Default for ModelChannel {
 impl ModelChannel {
     /// Whether `msg_type` belongs to the model channel.
     pub fn carries(msg_type: u8) -> bool {
-        matches!(msg_type, MSG_MODEL_BEGIN..=MSG_MODEL_END | MSG_BIND_BEGIN..=MSG_BIND_END | MSG_DELTA_BEGIN..=MSG_DELTA_END)
+        matches!(
+            msg_type,
+            MSG_MODEL_BEGIN..=MSG_MODEL_END
+                | MSG_MODEL_ZCHUNK
+                | MSG_BIND_BEGIN..=MSG_BIND_END
+                | MSG_DELTA_BEGIN..=MSG_DELTA_END
+        )
     }
 
     /// Takes one frame of the channel. A frame that does not decode is an error (fatal for the session); a delta that
@@ -1018,6 +1083,7 @@ impl ModelChannel {
         Ok(match msg_type {
             MSG_MODEL_BEGIN => self.model.begin(p).map(|_| Taken::Nothing)?,
             MSG_MODEL_CHUNK => self.model.chunk(p).map(|_| Taken::Nothing)?,
+            MSG_MODEL_ZCHUNK => self.model.zchunk(p).map(|_| Taken::Nothing)?,
             MSG_MODEL_END => {
                 let (id, m) = self.model.end(p)?;
                 self.add_model(id, Arc::new(m));
@@ -1128,6 +1194,7 @@ mod frame_type_tests {
             MSG_SHARE,
             MSG_MODEL_BEGIN,
             MSG_MODEL_CHUNK,
+            MSG_MODEL_ZCHUNK,
             MSG_MODEL_END,
             MSG_BIND_BEGIN,
             MSG_BIND_CHUNK,

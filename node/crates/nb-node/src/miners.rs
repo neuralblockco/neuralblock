@@ -212,15 +212,6 @@ impl MinerSet {
         result
     }
 
-    /// Forgets the weights every session holds, so the next job carries its model and bound sum again. After the tip
-    /// moved other than forward (a reorganisation, invalidateblock, reconsiderblock, preciousblock), a job can need
-    /// weights a miner already discarded (it keeps the last two).
-    pub fn forget_models(&self) {
-        for s in self.sessions.lock().expect("miner lock").values_mut() {
-            s.have = Have::default();
-        }
-    }
-
     /// A session's `MSG_NEED`: it could not use the model (a coded update it could not apply, a failed download) or the
     /// bound sum it was sent, so the next job carries the whole one again.
     pub fn need(&self, id: u64, kind: u8) {
