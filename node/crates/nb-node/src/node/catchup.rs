@@ -64,6 +64,13 @@ impl Node {
     /// Why the node gives no mining work now, or `None` when it may: not connected (mainnet) or in its initial sync.
     /// `now` is Unix seconds.
     pub fn behind(&self, now: u64) -> Option<String> {
+        // Stored blocks above the state file not checked yet: the tip is not the node's real tip (every network).
+        let deferred = self.deferred_count();
+        if deferred > 0 {
+            return Some(format!(
+                "checking {deferred} stored block(s) on the remote verifiers first: no mining work until then"
+            ));
+        }
         if !self.catchup_gate.load(Ordering::Relaxed) {
             return None;
         }

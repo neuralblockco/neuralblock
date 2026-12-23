@@ -13,6 +13,41 @@ permissions:
   contents: read
 
 jobs:
+  # The fast path: formatting, clippy and the tests of the latest changes, then the node binary for a deploy to the
+  # pool node, in minutes. The whole suite runs beside it (`checks`), and gates the releases.
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.99.1
+      - name: Rust formatting
+        run: cargo fmt --manifest-path node/Cargo.toml --all --check
+      - name: Clippy, warnings as errors
+        run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Node tests of the latest changes
+        run: |
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service --test min_shares --test deferred_replay --test shares_relay
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib -- checkpoint snapshot
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib -- cpu_engine resident_sums a_short_cpu_call a_cpu_sum_stops
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --lib -- remote roundsfile
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib -- model_channel frame_type
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib tests_min_shares
+      - name: Node binaries (linux x86_64)
+        run: |
+          cargo build --locked --release --manifest-path node/Cargo.toml --bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder
+          mkdir -p fast-bin
+          cp node/target/release/{nb-node,nb-wallet,nb-miner-cpu,nb-seeder} fast-bin/
+          (cd fast-bin && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fast-linux-x86_64
+          path: fast-bin/
+          retention-days: 7
+
   checks:
     runs-on: ubuntu-latest
     steps:
@@ -36,18 +71,6 @@ jobs:
         run: |
           python3 node/validators/asert_reference.py reference | cmp - node/vectors/asert_reference_runs.txt
           python3 node/validators/asert_reference.py s60 | cmp - node/vectors/asert_s60_h600.txt
-      - name: Rust formatting
-        run: cargo fmt --manifest-path node/Cargo.toml --all --check
-      - name: Clippy, warnings as errors
-        run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
-      # The tests of the latest changes first, so a failure there shows in minutes; the whole suite follows.
-      - name: Node tests of the latest changes
-        run: |
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service --test min_shares
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib -- checkpoint snapshot
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib -- cpu_engine resident_sums a_short_cpu_call
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib tests_min_shares
       - name: Node tests
         run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
       - name: Node self tests
@@ -181,7 +204,7 @@ jobs:
     # The GPU builds for Linux x86_64: the full node (nb-node with --gpu replay) and nb-miner-gpu, compiled with nvcc for
     # every supported class (sm_61 to sm_120). No GPU on the runner: compiling needs none, and every binary self-tests
     # its devices against the reference at start. Windows GPU users run these in WSL2.
-    needs: checks
+    needs: [fast, checks]
     # Ubuntu 22.04: supported by CUDA 12.9 (newer glibc headers clash with its math headers), and its older glibc
     # makes binaries that run on more Linux systems
     runs-on: ubuntu-22.04
@@ -217,7 +240,7 @@ jobs:
   release-binaries:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Node, wallet and CPU miner for every desktop platform, as downloadable artifacts of each run.
-    needs: checks
+    needs: [fast, checks]
     strategy:
       fail-fast: false
       matrix:
@@ -310,7 +333,7 @@ jobs:
   release-docker:
     # A version tag: the node and CPU-miner images on GitHub's container registry, tagged with the version.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [checks, docker]
+    needs: [fast, checks, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -173,6 +173,9 @@ pub struct BlockNote {
 /// Blocks whose monitoring notes are kept.
 pub const NOTES_KEPT: usize = 20_000;
 
+/// The tip whose training commitment the commit worker computes, with the token that cancels it.
+pub(crate) type Committing = Option<([u8; 32], Arc<std::sync::atomic::AtomicBool>)>;
+
 #[derive(Clone)]
 pub struct Node {
     pub(crate) inner: Arc<Mutex<NodeInner>>,
@@ -217,7 +220,13 @@ pub struct Node {
     /// winning-attempt checks, so the node neither announces nor serves them (`syncpoint.dat`; 0 if none).
     pub(crate) synced_at: Arc<std::sync::atomic::AtomicU32>,
     /// A template commitment is being computed off the node lock (`compute_wanted_commitment`).
-    pub(crate) committing: Arc<std::sync::atomic::AtomicBool>,
+    /// The tip whose training commitment the commit worker computes, and its cancel token.
+    pub(crate) committing: Arc<Mutex<Committing>>,
+    /// Stored blocks above the state file that a node with remote replays checks once its verifiers attached
+    /// (`connect_deferred`), in chain order.
+    pub(crate) deferred: Arc<Mutex<Vec<Block>>>,
+    /// What `save_rounds` wrote last: (first round, records, rounds).
+    pub(crate) rounds_saved: Arc<Mutex<Option<(Option<[u8; 32]>, usize, usize)>>>,
     /// The replay cache and its statistics (the node rules, `crate::replay`).
     pub(crate) replay: Arc<Mutex<crate::replay::ReplayBook>>,
     /// Parents of the blocks this node's miners submitted that are being checked: no new job is pushed on such a parent
@@ -363,6 +372,7 @@ impl Node {
             net.replay_floor.store(crate::sync::replay_floor(&config.data_dir), std::sync::atomic::Ordering::Relaxed);
         }
         let mut store = BlockStore::open_unresolved(&config.data_dir)?;
+        let mut deferred: Vec<Block> = Vec::new();
         let genesis = config.network.genesis.clone();
         let (params, dir) = (&config.network.chain, &config.data_dir);
         let (state, start) = if store.needs_chain() {
@@ -376,7 +386,19 @@ impl Node {
             if chain.first().map(|b| b.id()) != Some(genesis.id()) {
                 return Err(NodeError::Store("the store belongs to a different genesis".into()));
             }
-            crate::startup::open_state(params, &chain, dir, config.verify_pow)?
+            // Replays on remote verifiers: the stored blocks above the state file wait for them (`connect_deferred`).
+            let remote = !config.ledger && params.evaluator.as_ref().is_some_and(|e| e.is_remote());
+            if remote {
+                let (state, start) = crate::startup::open_state_deferred(params, &chain, dir, config.verify_pow)?;
+                let h = state.height() as usize;
+                if h + 1 < chain.len() {
+                    deferred = chain[h + 1..].to_vec();
+                    store.set_chain(&state.tip_id())?;
+                }
+                (state, start)
+            } else {
+                crate::startup::open_state(params, &chain, dir, config.verify_pow)?
+            }
         };
         if let Some(net) = &ledger {
             net.replay_floor.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -390,6 +412,22 @@ impl Node {
         // the store reads blocks from its log on demand (owned blocks)
         for block in store.all_blocks() {
             blocks.insert(block.id(), block);
+        }
+        // The deferred blocks and every stored block above them come back through `connect_deferred` and the peers.
+        if !deferred.is_empty() {
+            let mut gone: std::collections::BTreeSet<[u8; 32]> = deferred.iter().map(|b| b.id()).collect();
+            loop {
+                let more: Vec<[u8; 32]> = blocks
+                    .iter()
+                    .filter(|(id, b)| !gone.contains(*id) && gone.contains(&b.header.parent))
+                    .map(|(id, _)| *id)
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                gone.extend(more);
+            }
+            blocks.retain(|id, _| !gone.contains(id));
         }
         let ids: Vec<[u8; 32]> = blocks.keys().copied().collect();
         for id in ids {
@@ -512,6 +550,8 @@ impl Node {
             auto_resync: Arc::default(),
             synced_at: Arc::new(crate::sync::read_syncpoint(&config.data_dir).into()),
             committing: Arc::default(),
+            rounds_saved: Arc::default(),
+            deferred: Arc::new(Mutex::new(deferred)),
             replay: Arc::default(),
             submitting: Arc::default(),
             push_owed: Arc::default(),
@@ -1031,15 +1071,9 @@ impl Node {
                 fork_work
                     .is_some_and(|fw| reorg_allowed(inner.state.height().saturating_sub(f), best_work - fw, work - fw))
             });
-            // Equal work keeps the tip, except a sibling of a dead tip: the tip's round holds too few shares for any
-            // child (the consensus rules), so the chain moves on through the sibling (the node rules, minimum share
-            // list). Local policy, like the first-seen rule it refines.
-            let sibling_of_dead_tip = work == best_work
-                && height == inner.state.height()
-                && inner.blocks.get(&id).is_some_and(|b| b.header.parent == inner.state.tip().header.parent)
-                && tip_dead(&inner, now());
-            // A sibling is one block deep, always within the reorg cap; the cap's own test asks for strictly more work.
-            if !sibling_of_dead_tip && (work <= best_work || !allowed) {
+            // Equal work keeps the tip (first seen), a sibling of a tip whose round is short included: the round fills
+            // through share-only sibling jobs without the tip being replaced (the node rules, minimum share list).
+            if work <= best_work || !allowed {
                 return Ok(BlockOutcome::Side { height });
             }
             let missing = branch_to(&inner, id)
@@ -1248,9 +1282,11 @@ impl Node {
             self.spawn_publish(st, h);
         }
         self.spawn_publish(tip_state, new_height);
-        // The tip moved other than forward: the miners stop their old jobs (and clear a hold on a spent parent) and
-        // get the model and bound sum again with the next job. Outside the node lock.
-        self.miners.forget_models();
+        // The tip moved other than forward: the miners stop their old jobs (and clear a hold on a spent parent). Outside
+        // the node lock. What each miner holds is kept: a miner holds the last model and bound sum it was sent, so the
+        // next job sends them only when they differ (a coded update when the miner holds the parent's model), and a
+        // miner that lost one says `MSG_NEED`. Forgetting them sent the whole model again after every sibling
+        // (288 MB per job at P6).
         self.miners.broadcast(&nb_work::frame(nb_work::MSG_STOP, &[]));
         self.push_job_to_miners();
         trace_rss("jobs pushed after the reorganisation");
@@ -1282,6 +1318,12 @@ impl Node {
     pub fn job_summary(&self, id: u64) -> Option<([u8; 32], u32, usize)> {
         let inner = self.lock_inner();
         inner.work.job(id).map(|t| (t.job.parent, t.job.height, t.shares.len()))
+    }
+
+    /// Whether job `id` is share-only (a sibling job: no ticket meets its zero block target).
+    pub fn job_is_share_only(&self, id: u64) -> Option<bool> {
+        let inner = self.lock_inner();
+        inner.work.job(id).map(|t| t.job.target == [0u8; 32] && t.job.share_target != [0u8; 32])
     }
 
     /// The minimum share list of a child of the tip found at `now` (the consensus rules).
@@ -1337,8 +1379,22 @@ impl Node {
             }
         };
         let Some((tip, shares, st_p, st_pp, pp, height)) = wanted else { return };
-        if self.committing.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
+        // One commitment per tip. One for a tip that is gone is cancelled (it stops at its next chunk, or its remote
+        // call stops waiting) and this one is queued behind it on the same worker, so the current tip's starts at once
+        // and never two are in memory: a commitment for an old tip kept the worker for 16 minutes on the CPU while
+        // every job waited for the current one.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut cur = self.committing.lock().expect("committing");
+            match cur.as_ref() {
+                Some((t, _)) if *t == tip => return,
+                Some((t, old)) => {
+                    old.store(true, std::sync::atomic::Ordering::SeqCst);
+                    trace_work(&format!("commitment for tip {} cancelled: the tip moved", short(t)));
+                }
+                None => {}
+            }
+            *cur = Some((tip, cancel.clone()));
         }
         let node = self.clone();
         // On one long-lived thread, its memory trimmed after each (crate::mem): a new thread per commitment took a
@@ -1346,12 +1402,29 @@ impl Node {
         crate::mem::on_worker(
             "commit",
             Box::new(move || {
+                let done = |node: &Node| {
+                    let mut cur = node.committing.lock().expect("committing");
+                    if cur.as_ref().is_some_and(|(t, _)| *t == tip) {
+                        *cur = None;
+                    }
+                };
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    done(&node);
+                    return;
+                }
                 trace_rss(&format!("commitment of {} shares at height {height}: starts", shares.len()));
+                nb_pow::neuralhash::eval::set_cancel(Some(cancel.clone()));
                 let r = node.network.chain.commitment_for(&st_p, &st_pp, pp, height, &shares);
+                nb_pow::neuralhash::eval::set_cancel(None);
                 drop((st_p, st_pp));
                 crate::mem::trim();
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    trace_rss(&format!("commitment at height {height}: cancelled"));
+                    done(&node);
+                    return;
+                }
                 trace_rss(&format!("commitment at height {height}: done"));
-                node.committing.store(false, std::sync::atomic::Ordering::SeqCst);
+                done(&node);
                 let Ok(prefix) = r else { return };
                 {
                     let mut inner = node.lock_inner();
@@ -1682,11 +1755,76 @@ impl Node {
     pub fn now(&self) -> u64 {
         now()
     }
-}
 
-/// Whether no child of the tip can be valid now: the minimum share list applies to it and the node holds fewer
-/// listable shares of the tip's round (the consensus rules).
-pub(crate) fn tip_dead(inner: &NodeInner, now: u64) -> bool {
-    let min = nb_work::template::min_shares_next(&inner.state, now);
-    min.kmin > 0 && inner.state.listable_shares(inner.work.records(&inner.state.tip().header.parent)).len() < min.kmin
+    /// Stored blocks still waiting to be checked on the remote verifiers (`connect_deferred`).
+    pub fn deferred_count(&self) -> usize {
+        self.deferred.lock().expect("deferred").len()
+    }
+
+    /// Connects the stored blocks that `open` left for the remote verifiers, in order, through the normal path (their
+    /// shares checked on the verifiers). A block that does not connect ends it: the peers' blocks decide from there.
+    pub fn connect_deferred(&self) {
+        let blocks = std::mem::take(&mut *self.deferred.lock().expect("deferred"));
+        let n = blocks.len();
+        for (i, b) in blocks.into_iter().enumerate() {
+            let id = b.id();
+            let t = std::time::Instant::now();
+            match self.accept_block(b) {
+                Ok(o) => trace_work(&format!(
+                    "stored block {} ({} of {n}) checked again: {o:?} in {:.0} s",
+                    short(&id),
+                    i + 1,
+                    t.elapsed().as_secs_f32()
+                )),
+                Err(e) => {
+                    eprintln!("nb-node: stored block {} not connected again: {e}", short(&id));
+                    break;
+                }
+            }
+        }
+        // The tip moved on: work again (the gate held it while blocks were deferred).
+        self.push_job_to_miners();
+    }
+
+    /// The records held for the rounds the next blocks list: the tip's round (its parent's attempts) and the open round
+    /// (the tip's own), for `rounds.dat`.
+    pub fn held_rounds(&self) -> Vec<crate::roundsfile::Round> {
+        let inner = self.lock_inner();
+        if inner.state.height() == 0 {
+            return Vec::new();
+        }
+        let (parent, tip) = (inner.state.tip().header.parent, inner.state.tip_id());
+        [parent, tip].into_iter().map(|p| (p, inner.work.records(&p))).filter(|(_, r)| !r.is_empty()).collect()
+    }
+
+    /// Writes the held rounds to `rounds.dat` when they changed since the last write (by tip and count).
+    pub fn save_rounds(&self) {
+        let rounds = self.held_rounds();
+        let mark = (rounds.first().map(|r| r.0), rounds.iter().map(|r| r.1.len()).sum::<usize>(), rounds.len());
+        {
+            let mut last = self.rounds_saved.lock().expect("rounds saved");
+            if *last == Some(mark) {
+                return;
+            }
+            *last = Some(mark);
+        }
+        crate::roundsfile::save(&self.data_dir, &rounds);
+    }
+
+    /// Reads `rounds.dat` back on start: the records of rounds that are still the tip's or the open one are held again,
+    /// so the next block need not wait for a round to fill a second time. Returns how many were restored.
+    pub fn restore_rounds(&self) -> usize {
+        let rounds = crate::roundsfile::load(&self.data_dir);
+        let mut inner = self.lock_inner();
+        if inner.state.height() == 0 {
+            return 0;
+        }
+        let current = [inner.state.tip().header.parent, inner.state.tip_id()];
+        let params = inner.state.params.clone();
+        let mut n = 0;
+        for (parent, records) in rounds.into_iter().filter(|(p, _)| current.contains(p)) {
+            n += inner.work.add_records(&params, parent, &records).len();
+        }
+        n
+    }
 }

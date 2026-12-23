@@ -23,6 +23,7 @@ pub mod params;
 pub mod remote;
 pub mod replay;
 pub mod resend;
+pub mod roundsfile;
 pub mod rpc;
 pub mod rpc_chain;
 pub mod rpc_model;

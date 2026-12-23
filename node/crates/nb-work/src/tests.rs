@@ -159,6 +159,7 @@ fn the_model_channel_rebuilds_the_weights() {
         match t {
             MSG_MODEL_BEGIN => asm.begin(&p).unwrap(),
             MSG_MODEL_CHUNK => asm.chunk(&p).unwrap(),
+            crate::frames::MSG_MODEL_ZCHUNK => asm.zchunk(&p).unwrap(),
             MSG_MODEL_END => got = Some(asm.end(&p).unwrap()),
             _ => unreachable!(),
         }
@@ -170,24 +171,73 @@ fn the_model_channel_rebuilds_the_weights() {
     // A damaged weight is caught at the end (the chunk's weights start after its id and 12 bytes of head); a missing
     // chunk too. A u_last value outside -1..=1 is refused at once (a damaged u_last inside the range shows when the
     // next coded update does not give its weights id, and the miner then asks for the whole model).
+    // The chunks go compressed (work protocol 5): head (id, tensor, offset, count) then zstd of the byte planes.
+    let unz = |p: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        let n = u32::from_le_bytes(p[40..44].try_into().unwrap()) as usize;
+        (p[..44].to_vec(), zstd::bulk::decompress(&p[44..], 3 * n).unwrap())
+    };
+    let rez = |head: &[u8], planes: &[u8]| [head, &zstd::bulk::compress(planes, 1).unwrap()].concat();
+    let (head, planes) = unz(&payload_of(&frames[1]).1);
+    let n = planes.len() / 3;
+    let rest = || frames[2..frames.len() - 1].iter().map(|f| payload_of(f).1).collect::<Vec<_>>();
+    // A u_last outside -1..=1 is refused at once.
     let mut asm = ModelAssembler::default();
     asm.begin(&payload_of(&frames[0]).1).unwrap();
-    let mut bad_u = payload_of(&frames[1]).1;
-    let last = bad_u.len() - 1;
-    bad_u[last] = 5;
-    assert!(asm.chunk(&bad_u).is_err(), "u_last out of range");
+    let mut bad = planes.clone();
+    bad[3 * n - 1] = 5;
+    assert!(asm.zchunk(&rez(&head, &bad)).is_err(), "u_last out of range");
+    // A damaged weight is caught at the end (the weights do not hash to the id).
     let mut asm = ModelAssembler::default();
     asm.begin(&payload_of(&frames[0]).1).unwrap();
-    let mut chunk = payload_of(&frames[1]).1;
-    chunk[44] ^= 1;
-    asm.chunk(&chunk).unwrap();
-    for f in &frames[2..frames.len() - 1] {
-        asm.chunk(&payload_of(f).1).unwrap();
+    let mut bad = planes.clone();
+    bad[0] ^= 1;
+    asm.zchunk(&rez(&head, &bad)).unwrap();
+    for p in rest() {
+        asm.zchunk(&p).unwrap();
     }
     assert!(asm.end(&payload_of(frames.last().unwrap()).1).is_err());
+    // A missing chunk too.
     let mut asm = ModelAssembler::default();
     asm.begin(&payload_of(&frames[0]).1).unwrap();
     assert!(asm.end(&payload_of(frames.last().unwrap()).1).is_err());
+    // Hostile chunks are refused, never a panic or an allocation beyond the chunk's size: bytes that are not zstd,
+    // planes shorter or longer than the count says, a count above CHUNK_VALUES (a decompression bomb is bounded by it),
+    // a tensor or offset out of range, a chunk of another model.
+    let mut asm = ModelAssembler::default();
+    asm.begin(&payload_of(&frames[0]).1).unwrap();
+    assert!(asm.zchunk(&[head.as_slice(), b"not zstd at all"].concat()).is_err());
+    assert!(asm.zchunk(&rez(&head, &planes[..planes.len() - 3])).is_err(), "planes too short");
+    assert!(asm.zchunk(&rez(&head, &[planes.as_slice(), &[0, 0, 0]].concat())).is_err(), "planes too long");
+    let mut big = head.clone();
+    big[40..44].copy_from_slice(&((crate::CHUNK_VALUES + 1) as u32).to_le_bytes());
+    assert!(asm.zchunk(&rez(&big, &vec![0u8; 3 * (crate::CHUNK_VALUES + 1)])).is_err(), "count above the limit");
+    let mut far = head.clone();
+    far[32..36].copy_from_slice(&999u32.to_le_bytes());
+    assert!(asm.zchunk(&rez(&far, &planes)).is_err(), "tensor out of range");
+    let mut far = head.clone();
+    far[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(asm.zchunk(&rez(&far, &planes)).is_err(), "offset out of range");
+    let mut other = head.clone();
+    other[0] ^= 1;
+    assert!(asm.zchunk(&rez(&other, &planes)).is_err(), "a chunk of another model");
+    assert!(asm.zchunk(&head[..20]).is_err(), "a cut head");
+    // The plain chunk of the same values is still read (work protocol 4 frames on disk).
+    let mut plain = head.clone();
+    for k in 0..n {
+        plain.extend_from_slice(&[planes[k], planes[n + k]]);
+    }
+    plain.extend_from_slice(&planes[2 * n..]);
+    let mut asm = ModelAssembler::default();
+    asm.begin(&payload_of(&frames[0]).1).unwrap();
+    asm.chunk(&plain).unwrap();
+    for p in rest() {
+        asm.zchunk(&p).unwrap();
+    }
+    assert_eq!(asm.end(&payload_of(frames.last().unwrap()).1).unwrap().0, st.weights_id);
+    // Compressed: smaller than the plain frames.
+    let packed: usize = frames.iter().map(Vec::len).sum();
+    let plain_size: usize = st.model.profile().tensors().iter().map(|t| 3 * t.len()).sum();
+    assert!(packed < plain_size, "{packed} bytes of frames for {plain_size} bytes of values");
 }
 
 // A spend of a coinbase output that the next block cannot spend yet is left out of a template.

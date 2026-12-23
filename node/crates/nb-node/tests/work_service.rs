@@ -339,3 +339,42 @@ fn a_miner_that_holds_the_model_before_a_step_gets_only_its_coded_update() {
     drop(a);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// A miner speaking an older work protocol (before compressed model chunks and the verifier count) is refused at its
+// Hello with the session closed, instead of failing later on a frame type it cannot read; a current miner gets jobs.
+#[test]
+fn a_miner_on_an_older_protocol_is_refused_and_a_current_one_is_served() {
+    let dir = temp_dir("work-old-protocol");
+    let node = open(&dir);
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+    let hello = |version: u16| {
+        nb_work::frames::frame(
+            nb_work::frames::MSG_HELLO,
+            &nb_work::frames::Hello { version, name: "old".into(), lane: nb_work::frames::ANY_LANE }.encode(),
+        )
+    };
+    let mut old = TcpStream::connect(work.addr).expect("dial");
+    old.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    old.write_all(&hello(nb_work::frames::PROTOCOL_VERSION - 1)).unwrap();
+    // The session ends: reads reach the end (after the first job pushed before the Hello was read, if any).
+    let mut sink = [0u8; 1 << 16];
+    let t = std::time::Instant::now();
+    loop {
+        match old.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => assert!(t.elapsed() < Duration::from_secs(10), "the old miner's session stays open"),
+        }
+    }
+    let mut current = TcpStream::connect(work.addr).expect("dial");
+    current.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    current.write_all(&hello(nb_work::frames::PROTOCOL_VERSION)).unwrap();
+    let mut buf = Vec::new();
+    let job = read_job(&mut current, &mut buf);
+    assert_eq!(job.parent, node.tip_id(), "a current miner gets its job");
+    drop(work);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}

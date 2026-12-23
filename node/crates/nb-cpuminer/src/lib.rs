@@ -1,7 +1,7 @@
 // Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
 //! CPU miner client of the work service.
 //!
-//! The node sends the model of a job on the model channel (once per weights id: `MODEL_BEGIN`, `MODEL_CHUNK`s,
+//! The node sends the model of a job on the model channel (once per weights id: `MODEL_BEGIN`, `MODEL_ZCHUNK`s,
 //! `MODEL_END`), then the job, and a new job whenever the best block changes. An attempt is one nonce of the job's
 //! header with this miner's extranonce and the job's `time_start`: `key = attempt_key(header)` and
 //! `ticket = NeuralHash(model, lane file, key)`. A ticket that meets the share target
@@ -764,6 +764,7 @@ fn assemble(raw: &[u8], kind: u8, id: &[u8; 32]) -> Result<Got, String> {
         let done = match (kind, msg_type) {
             (SEED_MODEL, MSG_MODEL_BEGIN) => asm.begin(payload).map(|_| None),
             (SEED_MODEL, MSG_MODEL_CHUNK) => asm.chunk(payload).map(|_| None),
+            (SEED_MODEL, frames::MSG_MODEL_ZCHUNK) => asm.zchunk(payload).map(|_| None),
             (SEED_MODEL, MSG_MODEL_END) => asm.end(payload).map(|(i, st)| Some(Got::Model(i, st))),
             (SEED_BIND, MSG_BIND_BEGIN) => basm.begin(payload).map(|_| None),
             (SEED_BIND, MSG_BIND_CHUNK) => basm.chunk(payload).map(|_| None),

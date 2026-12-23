@@ -251,9 +251,15 @@ impl Node {
             let refresher = {
                 let (node, stop) = (node.clone(), stop2.clone());
                 std::thread::spawn(move || {
+                    let mut ticks = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(250));
                         node.refresh_miner_jobs(now());
+                        // The held rounds every 5 s when they changed (a restart keeps them).
+                        ticks += 1;
+                        if ticks.is_multiple_of(20) {
+                            node.save_rounds();
+                        }
                     }
                 })
             };
@@ -374,6 +380,12 @@ pub fn run(args: &[String]) -> i32 {
         Some(at) => log.note(&format!("state of block {at} read, replayed {} blocks in {secs:.0} s", start.replayed)),
         None => log.note(&format!("replayed {} blocks in {secs:.0} s", start.replayed)),
     }
+    if !options.ledger {
+        let n = node.restore_rounds();
+        if n > 0 {
+            log.note(&format!("{n} held share records of the current rounds read back"));
+        }
+    }
     log.startup(&configured, &hex(&genesis_id), height, &options.datadir, options.work_port);
     // askmodel: the tokenizer from the lanes or data directory, else downloaded in the background (not on regtest).
     crate::rpc_model::ensure_tokenizer(
@@ -457,6 +469,21 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Stored blocks above the state file wait for the remote verifiers (`Node::open`): checked once one has said it is
+    // ready, or after the grace (then the CPU fallback takes what they cannot).
+    let deferred = node.deferred_count();
+    if deferred > 0 {
+        log.note(&format!("{deferred} stored block(s) above the saved state: checked once a GPU verifier is attached"));
+        let node = node.clone();
+        std::thread::spawn(move || {
+            let r = crate::remote::remote();
+            let until = std::time::Instant::now() + crate::remote::LINK_GRACE;
+            while !r.usable() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            node.connect_deferred();
+        });
+    }
     log.note(&format!("work service {}", work.addr));
     crate::startup::save_on_stop(&node);
 
@@ -613,6 +640,19 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                         MSG_HELLO => {
                             if let Ok(h) = Hello::decode(&payload) {
                                 log.miner_named(&h.name, h.version);
+                                if h.version < frames::PROTOCOL_VERSION {
+                                    eprintln!(
+                                        "nb-node: miner {} speaks work protocol {}, older than {}: upgrade the miner \
+                                         (session closed)",
+                                        h.name,
+                                        h.version,
+                                        frames::PROTOCOL_VERSION
+                                    );
+                                    if let Ok(w) = writer.lock() {
+                                        let _ = w.shutdown(std::net::Shutdown::Both);
+                                    }
+                                    break 'read;
+                                }
                                 if h.lane != nb_work::ANY_LANE {
                                     node.set_miner_lane(session, h.lane);
                                     if node.job_wait(now()).is_none() {
@@ -637,6 +677,13 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                                 // uses (hundreds of MB at S6), queued on the same socket ahead of the calls. A model a
                                 // verifier lacks is sent on demand (`need`).
                                 node.unregister_miner(session);
+                            }
+                        }
+                        nb_work::verify::MSG_VERIFY_READY => {
+                            if let (Some(r), Some(n)) =
+                                (crate::remote::active(), nb_work::verify::parse_ready(&payload))
+                            {
+                                r.set_ready(session, n);
                             }
                         }
                         nb_work::verify::MSG_VSUM => {

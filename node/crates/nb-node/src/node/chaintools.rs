@@ -215,7 +215,7 @@ impl Node {
         let tip_state = inner.state.tip_state();
         drop(inner);
         trace_rss(&format!("chain cut back to {} at height {height}", short(&tip)));
-        self.miners.forget_models();
+        // Kept: what each miner holds (see `switch_to`).
         self.miners.broadcast(&nb_work::frame(nb_work::MSG_STOP, &[]));
         self.spawn_publish(tip_state, height);
         self.push_job_to_miners();

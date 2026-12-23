@@ -121,6 +121,29 @@ pub(crate) fn open_state(
     Ok((replayed, Start { loaded: None, replayed: height }))
 }
 
+/// `open_state` without the replay of the stored blocks above the newest state file that fits the chain: the state of
+/// that file and its height. A node whose replays run on remote verifiers checks those blocks once they have attached
+/// (`Node::connect_deferred`): opened here they ran on the CPU, before any verifier could attach (hours for a few
+/// blocks of full rounds). Without a fitting file, `open_state`.
+pub(crate) fn open_state_deferred(
+    params: &ChainParams,
+    chain: &[Block],
+    dir: &Path,
+    verify_pow: bool,
+) -> Result<(ChainState, Start), NodeError> {
+    for name in STATE_FILES {
+        if let Some(height) = file_height(dir, name)
+            && (height as usize) < chain.len()
+            && let Ok(mut state) = read_file(params, &chain[..=height as usize], dir, name)
+        {
+            state.verify_pow = verify_pow;
+            state.set_checkpoint_dir(dir.join("checkpoints"));
+            return Ok((state, Start { loaded: Some(height), replayed: 0 }));
+        }
+    }
+    open_state(params, chain, dir, verify_pow)
+}
+
 /// The best chain of a store whose index is missing or damaged, with its state; the index is written for it.
 ///
 /// The store offers its tips by decreasing work and the rules of the running node decide:
