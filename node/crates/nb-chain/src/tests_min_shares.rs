@@ -237,10 +237,14 @@ fn gaming_a_fake_short_round_is_bounded_and_costs_difficulty() {
     honest_s.connect_block(&fair).unwrap();
     let t_cheat = nb_block::Target::from_bits(cheat.next_bits(0).unwrap()).unwrap();
     let t_fair = nb_block::Target::from_bits(honest_s.next_bits(0).unwrap()).unwrap();
-    assert!(
-        crate::work::Work::of_target(&t_cheat) > crate::work::Work::of_target(&t_fair),
-        "early dating raises the difficulty"
-    );
+    // Compared as 256-bit numbers (the target is little-endian): a smaller target is a harder one. Not by `Work`,
+    // whose integer value is 1 for every target near regtest's easiest one.
+    let big_endian = |t: &nb_block::Target| {
+        let mut b = t.0;
+        b.reverse();
+        b
+    };
+    assert!(big_endian(&t_cheat) < big_endian(&t_fair), "early dating raises the difficulty");
     // And it cannot be dated at or below the median time.
     let mut h = demo::unmined(&cheat, 0, vec![], vec![], 1).header;
     h.time = cheat.median_time();
