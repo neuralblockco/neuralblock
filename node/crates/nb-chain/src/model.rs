@@ -949,10 +949,7 @@ impl ChainParams {
     /// away), the CPU sum stops as soon as it is back and the sum goes to it again (a few times at most). A sum stopped
     /// because its work is no longer wanted (`nb_pow::neuralhash::eval::set_cancel`) is `Unavailable`: not checked, never
     /// a fault of the block.
-    fn sum_on_best(
-        &self,
-        run: &dyn Fn(&dyn Evaluator) -> Result<(GradSum, Vec<Outcome>), ()>,
-    ) -> Result<(GradSum, Vec<Outcome>), ProofError> {
+    fn sum_on_best(&self, run: &SumRun<'_>) -> Result<(GradSum, Vec<Outcome>), ProofError> {
         for _ in 0..4 {
             if let Ok(x) = run(self.evaluator()) {
                 return Ok(x);
@@ -1104,3 +1101,6 @@ pub const COMMIT_VERSION: u8 = 1;
 /// How far above the input state's `res_e` a ledger node looks for the stepped model's `res_e` (node policy: a step
 /// raises it by at most `bitlen(hmax − 1) − 28 ≤ 35`, a stack by 2 more).
 const LEDGER_RES_E_SPAN: i32 = 40;
+
+/// A sum of a list on an engine (`sum_on_best`): the sum and the outcomes, or `()` when the engine failed.
+type SumRun<'a> = dyn Fn(&dyn Evaluator) -> Result<(GradSum, Vec<Outcome>), ()> + 'a;
