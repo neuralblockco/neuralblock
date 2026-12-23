@@ -896,9 +896,10 @@ impl Node {
         let unseen = self.unseen_listed(&parent.parent, &keys);
         {
             let min = self.network.chain.min_shares(height, block.header.time, &states.0, &states.1);
-            let mut inner = self.lock_inner();
-            if !inner.block_notes.contains_key(&id) {
-                inner.block_notes.insert(id, BlockNote { received: now(), min, unseen });
+            let mut guard = self.lock_inner();
+            let inner = &mut *guard;
+            if let std::collections::btree_map::Entry::Vacant(e) = inner.block_notes.entry(id) {
+                e.insert(BlockNote { received: now(), min, unseen });
                 inner.note_order.push_back(id);
                 while inner.note_order.len() > NOTES_KEPT {
                     if let Some(old) = inner.note_order.pop_front() {
