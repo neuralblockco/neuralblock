@@ -173,6 +173,9 @@ pub struct BlockNote {
 /// Blocks whose monitoring notes are kept.
 pub const NOTES_KEPT: usize = 20_000;
 
+/// What `save_rounds` wrote last: (first round, records, rounds).
+pub(crate) type RoundsMark = (Option<[u8; 32]>, usize, usize);
+
 /// The tip whose training commitment the commit worker computes, with the token that cancels it.
 pub(crate) type Committing = Option<([u8; 32], Arc<std::sync::atomic::AtomicBool>)>;
 
@@ -226,7 +229,7 @@ pub struct Node {
     /// (`connect_deferred`), in chain order.
     pub(crate) deferred: Arc<Mutex<Vec<Block>>>,
     /// What `save_rounds` wrote last: (first round, records, rounds).
-    pub(crate) rounds_saved: Arc<Mutex<Option<(Option<[u8; 32]>, usize, usize)>>>,
+    pub(crate) rounds_saved: Arc<Mutex<Option<RoundsMark>>>,
     /// The replay cache and its statistics (the node rules, `crate::replay`).
     pub(crate) replay: Arc<Mutex<crate::replay::ReplayBook>>,
     /// Parents of the blocks this node's miners submitted that are being checked: no new job is pushed on such a parent

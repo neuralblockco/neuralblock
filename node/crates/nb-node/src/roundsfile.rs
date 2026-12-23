@@ -51,10 +51,8 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Round>> {
         rest = &rest[36..];
         let len = n.checked_mul(SHARE_RECORD_BYTES)?;
         let raw = rest.get(..len)?;
-        let records = raw
-            .chunks_exact(SHARE_RECORD_BYTES)
-            .map(|c| ShareRecord::from_bytes(c.try_into().expect("a record's bytes")))
-            .collect::<Option<Vec<_>>>()?;
+        let records =
+            raw.as_chunks::<SHARE_RECORD_BYTES>().0.iter().map(ShareRecord::from_bytes).collect::<Option<Vec<_>>>()?;
         rest = &rest[len..];
         rounds.push((parent, records));
     }
