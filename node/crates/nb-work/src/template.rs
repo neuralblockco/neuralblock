@@ -124,6 +124,16 @@ pub fn branch_for_coinbase(other_leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
     branch
 }
 
+/// The minimum share list of a child of the tip mined at `now` (the consensus rules); no minimum at height 0.
+pub fn min_shares_next(state: &ChainState, now: u64) -> nb_chain::MinShares {
+    let h = state.height();
+    let time = now.max(state.median_time().saturating_add(1));
+    match h.checked_sub(1).and_then(|p| state.state_at(p)) {
+        Some(st_pp) => state.params.min_shares(h + 1, time, &state.tip_state(), &st_pp),
+        None => nb_chain::MinShares { kmin: 0, exempt: Some("early"), slow: false, late: false, round_secs: 0 },
+    }
+}
+
 /// A job together with the data to rebuild its block.
 pub struct Template {
     pub job: Job,
@@ -342,6 +352,13 @@ impl Work {
         // state, so they are not evaluated again here: under the node lock that cost one attempt per record per job.
         let kept = self.rounds.get(&state.tip().header.parent).cloned().unwrap_or_default();
         let mut shares = state.listable_shares(kept);
+        // The minimum share list of the next block (the consensus rules): never a job that cannot be valid. When the
+        // tip's round holds too few shares for any child, the miners work on a sibling of the tip instead, whose
+        // attempts add to that same round (the node rules, minimum share list).
+        let min = min_shares_next(state, now);
+        if shares.len() < min.kmin {
+            return self.make_sibling_job(state, miner_lock, lane, now);
+        }
         let tip_id = state.tip_id();
         let prefix = match self.commitment(&tip_id, &shares) {
             Some(p) => p,
@@ -349,6 +366,13 @@ impl Work {
                 let p = state.next_commitment(&shares).map_err(|e| e.to_string())?;
                 self.put_commitment(tip_id, &shares, p.clone());
                 p
+            }
+            None if min.kmin > 0 => {
+                // A list without it would be below the minimum: no job until its commitment is computed (off the
+                // lock by the caller; seconds with the round's running sum), then a job that lists it.
+                let n = shares.len();
+                self.wanted = Some((tip_id, shares));
+                return Err(format!("waiting for the commitment of {n} listed shares (the minimum is {})", min.kmin));
             }
             None => {
                 // Computed off the lock by the caller; this job lists no share meanwhile.
@@ -452,6 +476,86 @@ impl Work {
             }
             self.jobs.pop_first();
         }
+        Ok(id)
+    }
+
+    /// A job on a sibling of the tip (a child of the tip's parent) with the tip's own share list and commitment, for when
+    /// the tip's round holds too few shares for any child (the node rules, minimum share list). A sibling has the tip's
+    /// parent, height and model, so the tip's commitment is the sibling's too (`model_root` of the parent, tag 1 of the
+    /// same step on the same list, tag 2 of its sum, tag 3 of the same history). Its attempts are shares of that same
+    /// round, so mining it keeps adding to the round; it carries no transactions (the mempool is on the tip's UTXO set).
+    fn make_sibling_job(&mut self, state: &ChainState, miner_lock: [u8; 32], lane: u8, now: u64) -> Result<u64, String> {
+        let h = state.height();
+        if h < 2 {
+            return Err("the tip's round is short and there is no sibling below height 2".into());
+        }
+        let p = state.tip().clone();
+        let st_pp = state.state_at(h - 1).ok_or("the tip's parent state is not kept")?;
+        if lane as usize >= st_pp.lanes() {
+            return Err(format!("lane {lane} is not a lane of the tip's parent"));
+        }
+        let witness =
+            p.txs.first().and_then(|cb| cb.inputs.first()).map(|i| i.witness.clone()).ok_or("the tip has no coinbase")?;
+        let bind = state.params.verify_bind(h + 2) >= 1;
+        nb_chain::ledger::parse_commitment(&witness, h, bind).ok_or("the tip's commitment does not parse")?;
+        let prefix = witness[..40 + 2 + 34 * if bind { 3 } else { 2 }].to_vec();
+        let reward = subsidy(h);
+        let t_share = treasury(h, reward);
+        let outputs = coinbase_outputs(
+            reward - t_share,
+            t_share,
+            miner_lock,
+            state.params.treasury_lock,
+            state.params.treasury_lock_type,
+        );
+        let coinbase_tx = |ex: u8| {
+            let mut witness = prefix.clone();
+            witness.extend(std::iter::repeat_n(ex, self.extranonce_size as usize));
+            Transaction {
+                version: 1,
+                inputs: vec![TxIn { prev_txid: [0u8; 32], prev_index: 0xFFFF_FFFF, witness }],
+                outputs: outputs.clone(),
+            }
+        };
+        let zeros = coinbase_tx(0x00);
+        let (bytes_a, bytes_b) = (zeros.encode(), coinbase_tx(0xFF).encode());
+        let off = bytes_a
+            .iter()
+            .zip(bytes_b.iter())
+            .position(|(a, b)| a != b)
+            .ok_or("placeholder extranonce not found in the coinbase")?;
+        let n = self.extranonce_size as usize;
+        let bits = state.params.lane_bits(&st_pp, lane as usize).map_err(|e| e.to_string())?;
+        let target = Target::from_bits(bits).map_err(|e| e.to_string())?;
+        let round_target = share_target(&target, state.params.share_ratio(st_pp.stacked));
+        let id = self.next_id;
+        self.next_id += 1;
+        let dataset = state.params.dataset(st_pp.stacked, st_pp.lanes(), lane as usize, h);
+        let job = Job {
+            id,
+            clean: true,
+            version: 1,
+            parent: p.header.parent,
+            time_start: now.max(state.median_time().saturating_add(1)),
+            time_window: 3600,
+            lane,
+            aflags: state.params.bind_flags(h),
+            bits,
+            target: target.0,
+            share_target: round_target.0,
+            coinbase_prefix: bytes_a[..off].to_vec(),
+            coinbase_suffix: bytes_a[off + n..].to_vec(),
+            extranonce_size: self.extranonce_size,
+            branch: branch_for_coinbase(&[]),
+            tx_count: 1,
+            share_root: share_root(&p.shares),
+            height: h,
+            expiry: now.saturating_add(300),
+            weights_id: st_pp.weights_id,
+            dataset_id: dataset.id(),
+            bind_root: st_pp.bind.root,
+        };
+        self.jobs.insert(id, Template { job, txs: vec![zeros], shares: p.shares.clone(), on: st_pp });
         Ok(id)
     }
 

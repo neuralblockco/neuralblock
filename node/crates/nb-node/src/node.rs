@@ -154,7 +154,24 @@ pub struct NodeInner {
     /// Lock that the jobs pay (`--miner-lock`); without it the node gives no work to miners.
     pub miner_lock: Option<[u8; 32]>,
     pub last_block_at: u64,
+    /// Monitoring notes of the newest checked blocks (`getblock`): first-seen time, minimum share list, unseen shares.
+    pub block_notes: BTreeMap<[u8; 32], BlockNote>,
+    pub note_order: std::collections::VecDeque<[u8; 32]>,
 }
+
+/// What a node noted about a block it checked, for monitoring (the node rules, minimum share list; not consensus).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockNote {
+    /// When the node first had the block (Unix seconds).
+    pub received: u64,
+    /// The block's minimum share list and why.
+    pub min: nb_chain::MinShares,
+    /// Listed shares the node had not seen in relay before the block.
+    pub unseen: usize,
+}
+
+/// Blocks whose monitoring notes are kept.
+pub const NOTES_KEPT: usize = 20_000;
 
 #[derive(Clone)]
 pub struct Node {
@@ -460,6 +477,8 @@ impl Node {
             heights,
             block_work,
             side_models: BTreeMap::new(),
+            block_notes: BTreeMap::new(),
+            note_order: std::collections::VecDeque::new(),
             best_index,
             miner_lock: None,
             last_block_at: now,
@@ -875,6 +894,19 @@ impl Node {
         // one per listed share without a cached verdict (the consensus rules, the node rules).
         let keys = self.listed_keys(&block, &parent.parent, &states.1);
         let unseen = self.unseen_listed(&parent.parent, &keys);
+        {
+            let min = self.network.chain.min_shares(height, block.header.time, &states.0, &states.1);
+            let mut inner = self.lock_inner();
+            if !inner.block_notes.contains_key(&id) {
+                inner.block_notes.insert(id, BlockNote { received: now(), min, unseen });
+                inner.note_order.push_back(id);
+                while inner.note_order.len() > NOTES_KEPT {
+                    if let Some(old) = inner.note_order.pop_front() {
+                        inner.block_notes.remove(&old);
+                    }
+                }
+            }
+        }
         // With resident running sums, the records of the round that the block leaves out are replayed again to be
         // subtracted: charged to the block's sender too (the node rules, rule 4).
         let resident = self.network.chain.evaluator.as_ref().is_some_and(|e| e.has_resident_sums());
@@ -998,7 +1030,14 @@ impl Node {
                 fork_work
                     .is_some_and(|fw| reorg_allowed(inner.state.height().saturating_sub(f), best_work - fw, work - fw))
             });
-            if work <= best_work || !allowed {
+            // Equal work keeps the tip, except a sibling of a dead tip: the tip's round holds too few shares for any
+            // child (the consensus rules), so the chain moves on through the sibling (the node rules, minimum share
+            // list). Local policy, like the first-seen rule it refines.
+            let sibling_of_dead_tip = work == best_work
+                && height == inner.state.height()
+                && inner.blocks.get(&id).is_some_and(|b| b.header.parent == inner.state.tip().header.parent)
+                && tip_dead(&inner, now());
+            if (work <= best_work && !sibling_of_dead_tip) || !allowed {
                 return Ok(BlockOutcome::Side { height });
             }
             let missing = branch_to(&inner, id)
@@ -1235,6 +1274,23 @@ impl Node {
         };
         self.compute_wanted_commitment();
         r
+    }
+
+    /// Job `id`'s parent, height and number of listed shares (monitoring and tests).
+    pub fn job_summary(&self, id: u64) -> Option<([u8; 32], u32, usize)> {
+        let inner = self.lock_inner();
+        inner.work.job(id).map(|t| (t.job.parent, t.job.height, t.shares.len()))
+    }
+
+    /// The minimum share list of a child of the tip found at `now` (the consensus rules).
+    pub fn min_shares_next(&self, now: u64) -> nb_chain::MinShares {
+        nb_work::template::min_shares_next(&self.lock_inner().state, now)
+    }
+
+    /// The listable shares held for the tip's round (those the next block lists).
+    pub fn round_held(&self) -> usize {
+        let inner = self.lock_inner();
+        inner.state.listable_shares(inner.work.records(&inner.state.tip().header.parent)).len()
     }
 
     /// The commitment of the empty share list on the tip, computed without the node lock and kept, so a job finds it:
@@ -1624,4 +1680,11 @@ impl Node {
     pub fn now(&self) -> u64 {
         now()
     }
+}
+
+/// Whether no child of the tip can be valid now: the minimum share list applies to it and the node holds fewer
+/// listable shares of the tip's round (the consensus rules).
+pub(crate) fn tip_dead(inner: &NodeInner, now: u64) -> bool {
+    let min = nb_work::template::min_shares_next(&inner.state, now);
+    min.kmin > 0 && inner.state.listable_shares(inner.work.records(&inner.state.tip().header.parent)).len() < min.kmin
 }

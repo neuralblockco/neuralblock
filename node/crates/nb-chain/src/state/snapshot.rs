@@ -439,6 +439,7 @@ fn get_state<R: Read>(
         last_lane,
         lane_run,
         time,
+        times: vec![time],
         history,
         assumed,
     })
@@ -504,7 +505,9 @@ impl ChainState {
             };
             let mut input = std::io::BufReader::new(f);
             match read_checkpoint(&mut input, &self.params, &self.chain_id) {
-                Ok((h2, id, st, sp)) if h2 == h && id == self.id_at(h) => {
+                Ok((h2, id, mut st, mut sp)) if h2 == h && id == self.id_at(h) => {
+                    st.times = times_at(&self.blocks, h);
+                    sp.times = times_at(&self.blocks, h - 1);
                     if self.params.ledger.is_some()
                         && check_ledger_checkpoint(&self.params, &self.blocks, h, &st, &sp).is_err()
                     {
@@ -619,12 +622,17 @@ impl ChainState {
         let mut checkpoints = VecDeque::new();
         for _ in 0..r.count(2)? {
             let h = r.u32()?;
-            let (st, sp) = if r.v2 {
+            let (mut st, mut sp) = if r.v2 {
                 let sp = get_state(&mut r, &params, None)?;
                 (get_state(&mut r, &params, Some(&sp))?, sp)
             } else {
                 (get_state(&mut r, &params, None)?, get_state(&mut r, &params, None)?)
             };
+            if h == 0 || h as usize >= blocks.len() {
+                return Err("snapshot: a checkpoint above the tip".into());
+            }
+            st.times = times_at(&blocks, h);
+            sp.times = times_at(&blocks, h - 1);
             checkpoints.push_back((h, Arc::new(st), Arc::new(sp)));
         }
         check_digest(r, "snapshot")?;
@@ -714,6 +722,14 @@ pub struct Snapshot {
     totals: [u128; 3],
     undos: Vec<Undo>,
     checkpoints: Vec<(u32, Arc<BlockState>, Arc<BlockState>)>,
+}
+
+/// The times of the block at height `h` of `blocks` (the best chain from genesis) and of up to `RECENT_TIMES − 1`
+/// predecessors, oldest first: a block state's `times`, which state files do not carry.
+pub(crate) fn times_at(blocks: &[Block], h: u32) -> Vec<u64> {
+    let h = h as usize;
+    let from = (h + 1).saturating_sub(crate::params::RECENT_TIMES);
+    blocks[from..=h].iter().map(|b| b.header.time).collect()
 }
 
 /// The first bytes of a checkpoint file (`write_checkpoint`).

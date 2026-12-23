@@ -84,7 +84,7 @@ pub(crate) fn block_json(node: &Node, block: &Block) -> Value {
     let id = block.id();
     let (height, best, confirmations) = standing(node, &id);
     let header = &block.header;
-    object(vec![
+    let mut v = object(vec![
         ("hash", Value::String(hex(&id))),
         ("height", height.map_or(Value::Null, number)),
         ("mainchain", Value::Bool(best)),
@@ -100,7 +100,35 @@ pub(crate) fn block_json(node: &Node, block: &Block) -> Value {
         ("size", Value::Number(block.encode().len() as i64)),
         ("shares", Value::Number(block.shares.len() as i64)),
         ("tx", Value::Array(block.txs.iter().map(|tx| object(tx_json(tx))).collect())),
-    ])
+    ]);
+    // Monitoring notes of a block this node checked (the node rules, minimum share list): absent for older blocks.
+    let note = node.lock_inner().block_notes.get(&id).copied();
+    if let (Some(n), Value::Object(map)) = (note, &mut v) {
+        map.insert("received".into(), Value::Number(n.received.min(i64::MAX as u64) as i64));
+        map.insert("kmin".into(), Value::Number(n.min.kmin as i64));
+        map.insert("exempt".into(), Value::String(n.min.exempt.unwrap_or("").into()));
+        map.insert("slow".into(), Value::Bool(n.min.slow));
+        map.insert("late".into(), Value::Bool(n.min.late));
+        map.insert("roundsecs".into(), Value::Number(n.min.round_secs));
+        map.insert("unseen".into(), Value::Number(n.unseen as i64));
+    }
+    v
+}
+
+/// `getroundstats parent`: the shares of the round whose attempts have `parent` as their parent that the node holds
+/// (seen in relay or from its miners), and how many of them it could list now (monitoring; the node rules).
+pub(crate) fn getroundstats(node: &Node, params: &[Value]) -> Result<Value, RpcError> {
+    let text = required_str(params, 0, "parent")?;
+    let parent = parse_hex32(text).ok_or_else(|| RpcError::new(-8, "parent must be 64 hex characters"))?;
+    let inner = node.lock_inner();
+    let held = inner.work.records(&parent);
+    let listable =
+        if inner.state.tip().header.parent == parent { inner.state.listable_shares(held.clone()).len() } else { 0 };
+    Ok(object(vec![
+        ("parent", Value::String(hex(&parent))),
+        ("held", Value::Number(held.len() as i64)),
+        ("listable", Value::Number(listable as i64)),
+    ]))
 }
 
 /// `gettransaction txid [height]`. The node keeps no index of transactions: with a height the transaction is read
