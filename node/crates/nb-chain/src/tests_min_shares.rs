@@ -224,14 +224,16 @@ fn liveness_a_round_short_on_shares_is_extended_through_a_sibling() {
 #[test]
 fn gaming_a_fake_short_round_is_bounded_and_costs_difficulty() {
     // A producer dates its block P 60 s after PP to exempt its next block. The median rule bounds how early P may be
-    // dated, and ASERT makes the blocks after an early-dated one harder.
-    let (mut honest_s, p) = setup(14, 600);
-    let (mut cheat, _) = setup(14, 600);
+    // dated, and ASERT makes the blocks after an early-dated one harder. The chain runs ahead of its schedule (500 s
+    // blocks), so its target is below the easiest one and moves with the dates (at or behind schedule it stays at the
+    // easiest target, regtest's anchor, whatever the date).
+    let (mut honest_s, p) = setup(14, 500);
+    let (mut cheat, _) = setup(14, 500);
     let shares: Vec<ShareRecord> = cheat.valid_shares(p.clone());
     let (early, _) = demo::mine(&cheat, 0, vec![], shares.clone(), 60, 0);
     cheat.connect_block(&early).unwrap();
     assert_eq!(kmin(&cheat, 600).exempt, Some("short-round"), "the cheat gets its exemption");
-    let (fair, _) = demo::mine(&honest_s, 0, vec![], shares, 600, 0);
+    let (fair, _) = demo::mine(&honest_s, 0, vec![], shares, 500, 0);
     honest_s.connect_block(&fair).unwrap();
     let t_cheat = nb_block::Target::from_bits(cheat.next_bits(0).unwrap()).unwrap();
     let t_fair = nb_block::Target::from_bits(honest_s.next_bits(0).unwrap()).unwrap();
