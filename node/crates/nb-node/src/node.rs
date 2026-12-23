@@ -1038,7 +1038,8 @@ impl Node {
                 && height == inner.state.height()
                 && inner.blocks.get(&id).is_some_and(|b| b.header.parent == inner.state.tip().header.parent)
                 && tip_dead(&inner, now());
-            if (work <= best_work && !sibling_of_dead_tip) || !allowed {
+            // A sibling is one block deep, always within the reorg cap; the cap's own test asks for strictly more work.
+            if !sibling_of_dead_tip && (work <= best_work || !allowed) {
                 return Ok(BlockOutcome::Side { height });
             }
             let missing = branch_to(&inner, id)
