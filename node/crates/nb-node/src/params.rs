@@ -40,10 +40,11 @@ pub const REGTEST_GENESIS_TIME: u64 = 1_790_000_000;
 pub const MAINNET_ANCHOR_BITS: u32 = 0xDD80_0000;
 /// Testnet starts 16 times easier: 2^248.
 pub const TESTNET_ANCHOR_BITS: u32 = 0xE180_0000;
-/// `MIN_SHARES_FROM` (the consensus rules): the testnet checks the minimum share list from this height (a multiple
-/// of 12, after the release that brings the rule); mainnet from height 3, its first block with a complete round.
-pub const TESTNET_MIN_SHARES_FROM: u32 = 1_200;
-pub const MAINNET_MIN_SHARES_FROM: u32 = 3;
+/// `MIN_SHARES_FROM` (the consensus rules): the testnet checks the minimum share list from this height (after the
+/// release that brings the rule is running on its block producers); mainnet from genesis (heights 1 and 2 have no
+/// complete round and are exempt by the rule itself).
+pub const TESTNET_MIN_SHARES_FROM: u32 = 800;
+pub const MAINNET_MIN_SHARES_FROM: u32 = 0;
 
 /// The treasury of mainnet: an ML-DSA-65 (post-quantum) single-key lock, `BLAKE3("nb-mldsa65" || public key)`
 /// (address `neu1qu5ezc4f84khjqek55lme6m0hg0krhvm50vax3n9vchg4qj6vjmxsag34cg`).
