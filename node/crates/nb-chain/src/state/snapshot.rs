@@ -507,7 +507,7 @@ impl ChainState {
             match read_checkpoint(&mut input, &self.params, &self.chain_id) {
                 Ok((h2, id, mut st, mut sp)) if h2 == h && id == self.id_at(h) => {
                     st.times = times_at(&self.blocks, h);
-                    sp.times = times_at(&self.blocks, h - 1);
+                    sp.times = times_at(&self.blocks, h.saturating_sub(1));
                     if self.params.ledger.is_some()
                         && check_ledger_checkpoint(&self.params, &self.blocks, h, &st, &sp).is_err()
                     {
@@ -628,11 +628,12 @@ impl ChainState {
             } else {
                 (get_state(&mut r, &params, None)?, get_state(&mut r, &params, None)?)
             };
-            if h == 0 || h as usize >= blocks.len() {
+            if h as usize >= blocks.len() {
                 return Err("snapshot: a checkpoint above the tip".into());
             }
+            // The genesis checkpoint (a young chain's) is its own parent.
             st.times = times_at(&blocks, h);
-            sp.times = times_at(&blocks, h - 1);
+            sp.times = times_at(&blocks, h.saturating_sub(1));
             checkpoints.push_back((h, Arc::new(st), Arc::new(sp)));
         }
         check_digest(r, "snapshot")?;
