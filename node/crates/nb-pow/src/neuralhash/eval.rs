@@ -577,6 +577,47 @@ pub fn cpu_peak() -> usize {
     CPU_PEAK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Attempts a call runs per turn of the CPU gate. A long call (a list's commitment: thousands of attempts, hours on a
+/// small server's CPU) gives the gate up between chunks, so a short call (a block's own attempt) waits seconds, not
+/// hours (a testnet node froze at a block whose single attempt waited behind such a list).
+pub const CPU_CHUNK: usize = 8;
+
+/// Calls of more than `CPU_CHUNK` attempts that may hold a model-sized sum at once (memory: each holds one); short
+/// calls do not count, so they never wait for a slot.
+pub const CPU_SUM_SLOTS: usize = 2;
+
+static SUM_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+static SUM_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A slot of `CPU_SUM_SLOTS`, held while a long summing call runs.
+struct SumSlot;
+
+impl SumSlot {
+    fn take() -> SumSlot {
+        let (lock, cv) = &SUM_SLOTS;
+        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= CPU_SUM_SLOTS {
+            n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        SUM_PEAK.fetch_max(*n, std::sync::atomic::Ordering::SeqCst);
+        SumSlot
+    }
+}
+
+impl Drop for SumSlot {
+    fn drop(&mut self) {
+        let (lock, cv) = &SUM_SLOTS;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        cv.notify_one();
+    }
+}
+
+/// The most long summing calls that held a sum at once (tests).
+pub fn sum_peak() -> usize {
+    SUM_PEAK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 impl ReferenceEngine {
     fn attempt(state: &State, it: &Item, bind: Bind) -> super::Attempt {
         state.attempt_bound_fast(&it.dataset, &it.key, it.lane, bind.level, bind.sum)
@@ -591,14 +632,15 @@ impl Evaluator for ReferenceEngine {
         items: &[Item],
         bind: Bind,
     ) -> Result<Vec<Outcome>, EvalError> {
-        let _turn = CpuTurn::take();
-        Ok(items
-            .iter()
-            .map(|it| {
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(CPU_CHUNK) {
+            let _turn = CpuTurn::take();
+            for it in chunk {
                 let a = ReferenceEngine::attempt(state, it, bind);
-                Outcome { ticket: a.ticket(), hmax: a.hmax() }
-            })
-            .collect())
+                out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
+            }
+        }
+        Ok(out)
     }
 
     fn add_to_sum(
@@ -610,13 +652,16 @@ impl Evaluator for ReferenceEngine {
         bind: Bind,
         sum: &mut GradSum,
     ) -> Result<Vec<Outcome>, EvalError> {
-        let _turn = CpuTurn::take();
+        let _slot = (items.len() > CPU_CHUNK).then(SumSlot::take);
         let mut part = GradSum::new(state.profile());
         let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            let a = ReferenceEngine::attempt(state, it, bind);
-            out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
-            part.add(&a);
+        for chunk in items.chunks(CPU_CHUNK) {
+            let _turn = CpuTurn::take();
+            for it in chunk {
+                let a = ReferenceEngine::attempt(state, it, bind);
+                out.push(Outcome { ticket: a.ticket(), hmax: a.hmax() });
+                part.add(&a);
+            }
         }
         if sign >= 0 {
             sum.merge(&part);
@@ -855,6 +900,50 @@ mod tests {
         });
         assert_eq!(together, alone, "the same results side by side");
         assert_eq!(cpu_peak(), 1, "never two CPU batches at once");
+    }
+
+    // The node froze at a block whose single attempt waited for hours behind a list's commitment on the CPU engine. A
+    // short call now gets the gate between the long call's chunks: it finishes well before the long call does. Long
+    // summing calls hold at most CPU_SUM_SLOTS sums at once (memory), and short calls never wait for a slot.
+    #[test]
+    fn a_short_cpu_call_is_not_starved_by_a_long_one() {
+        use std::time::Instant;
+        let (profile, st, ds) = lanes2();
+        let wid = st.weights_id();
+        let empty = BoundSum::empty();
+        let st = Arc::new(st);
+        let long_items = items(&ds, 0, 200);
+        let short_item = items(&ds, 1, 1);
+        let (long_done, short_done) = std::thread::scope(|sc| {
+            let long = sc.spawn(|| {
+                let mut sum = GradSum::new(&profile);
+                ReferenceEngine
+                    .add_to_sum(&st, &wid, &long_items, 1, Bind { level: 0, sum: &empty }, &mut sum)
+                    .unwrap();
+                Instant::now()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let short = sc.spawn(|| {
+                ReferenceEngine.tickets(&st, &wid, &short_item, Bind { level: 0, sum: &empty }).unwrap();
+                Instant::now()
+            });
+            (long.join().unwrap(), short.join().unwrap())
+        });
+        assert!(short_done < long_done, "the one-attempt call finished before the 200-attempt call");
+        // Six long summing calls side by side: at most CPU_SUM_SLOTS hold a sum at once.
+        std::thread::scope(|sc| {
+            for _ in 0..6 {
+                let (st, ds, empty, profile) = (&st, &ds, &empty, &profile);
+                sc.spawn(move || {
+                    let mut sum = GradSum::new(profile);
+                    ReferenceEngine
+                        .add_to_sum(st, &wid, &items(ds, 0, 16), 1, Bind { level: 0, sum: empty }, &mut sum)
+                        .unwrap();
+                });
+            }
+        });
+        assert!(sum_peak() <= CPU_SUM_SLOTS, "at most {CPU_SUM_SLOTS} long sums at once, saw {}", sum_peak());
+        assert_eq!(cpu_peak(), 1, "the CPU gate still runs one chunk at a time");
     }
 
     // the node rules, the exactness rules: a resident sum that held attempts of both lanes, reconciled with a list of
