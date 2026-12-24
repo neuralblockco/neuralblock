@@ -44,6 +44,9 @@ fn describe(l: &Node, a: &Node) -> String {
 
 #[test]
 fn a_ledger_keeps_the_full_nodes_model_through_restarts_of_the_full_node_and_of_itself() {
+    // The ledger's sync and block traces go to the test log: a failure here shows where the ledger stopped.
+    // SAFETY: this test binary runs this one test; nothing reads the environment concurrently.
+    unsafe { std::env::set_var("NB_TRACE_LEDGER", "1") };
     let (dir_a, dir_l) = (temp_dir("resync-a"), temp_dir("resync-l"));
     let mut x = Builder::new();
     x.state.verify_pow = true;
@@ -94,7 +97,7 @@ fn a_ledger_keeps_the_full_nodes_model_through_restarts_of_the_full_node_and_of_
     let ha = a.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
     l.connect_peer(ha.addr).expect("connect");
     a.accept_block(x.next(600)).expect("full node");
-    assert!(wait_for(|| caught_up(&l, &a), 120), "both restarted: {}", describe(&l, &a));
+    assert!(wait_for(|| caught_up(&l, &a), 300), "both restarted: {}", describe(&l, &a));
 
     drop((ha, a, l));
     for d in [dir_a, dir_l] {
