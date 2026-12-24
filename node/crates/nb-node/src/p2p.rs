@@ -1326,6 +1326,9 @@ fn ledger_block_worker(
         // its waiting block and checking for being stuck only when the flood pauses.
         // Bitcoin Core's stall detection is a timer on progress in the same way.
         let mut last_tick = std::time::Instant::now();
+        // `NB_CHECK_DELAY_MS`: a pause before each received block's check, as on the full node's worker (tests and
+        // drills; unset: none).
+        let delay = std::env::var("NB_CHECK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
         loop {
             // `retried`: a kept block tried again at a tick (it arrives unsolicited, but its successors are still to come).
             let got = match TICK.checked_sub(last_tick.elapsed()) {
@@ -1333,7 +1336,12 @@ fn ledger_block_worker(
                 _ => Err(std::sync::mpsc::RecvTimeoutError::Timeout),
             };
             let (block, solicited, retried) = match got {
-                Ok((b, s)) => (b, s, false),
+                Ok((b, s)) => {
+                    if let Some(ms) = delay {
+                        thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    (b, s, false)
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     last_tick = std::time::Instant::now();
@@ -1365,7 +1373,9 @@ fn ledger_block_worker(
                     // again; nothing else would on a quiet chain (testnet: a ledger node stayed assumed at 853 with
                     // the model of 826 after its sync point was dropped, through restarts, until a block came).
                     let assumed_idle = node.tip_state().assumed && node.sync_height().is_none();
-                    if far_behind || assumed_idle || unavailable_since.is_some_and(|t| t.elapsed() >= STALE) {
+                    // And while a sync point heard from one network group waits out `sync_lone_after_secs` (testnet).
+                    let lone = node.sync_lone_waiting();
+                    if far_behind || assumed_idle || lone || unavailable_since.is_some_and(|t| t.elapsed() >= STALE) {
                         // Stuck (old blocks whose chunks or updates no peer holds): join through a sync point.
                         if node.peers.is_full(peer_id)
                             && let Some(f) = node.sync_request(peer_id, 0, true)

@@ -166,6 +166,16 @@ pub fn load_pinned(
     ))
 }
 
+/// `SYNC_LONE_AFTER` of a network: on testnet, a ledger node that has heard a sync point from one network group only
+/// for this long takes it (the testnet has often had a single full node; checking every block on a CPU took about
+/// 12 hours). `None` on mainnet: there, `SYNC_MIN_SOURCES` distinct groups are always required.
+pub fn sync_lone_after_secs(network: Network) -> Option<u64> {
+    match network {
+        Network::Testnet => Some(600),
+        Network::Mainnet | Network::Regtest => None,
+    }
+}
+
 /// `SYNC_MIN_SOURCES` of a network: 2 on mainnet and testnet; 1 on regtest, whose local runs have loopback peers only.
 pub fn sync_min_sources(network: Network) -> usize {
     match network {
@@ -238,6 +248,9 @@ pub struct NetworkParams {
     /// `SYNC_MIN_SOURCES`: full-node peers in distinct network groups that must offer the same sync point before a
     /// ledger node takes it (the node rules).
     pub sync_min_sources: usize,
+    /// `SYNC_LONE_AFTER`: after this many seconds with a plausible sync point offered by one network group only, a
+    /// ledger node takes it (testnet only; `None`: never, `sync_min_sources` groups are required).
+    pub sync_lone_after_secs: Option<u64>,
     /// The release's checkpoints, (height, block id), ascending (node policy, the node rules): a block at a checkpoint
     /// height must be that block, no branch may fork below the last one once the node has passed it, and a node below
     /// the last one gives no mining work. Only blocks every honest node already holds; empty on a new network.
@@ -498,6 +511,7 @@ impl Network {
             assume_valid: None,
             min_chain_work: nb_chain::Work::ZERO,
             sync_min_sources: sync_min_sources(self),
+            sync_lone_after_secs: sync_lone_after_secs(self),
             checkpoints: checkpoints(self),
         })
     }
