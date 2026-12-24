@@ -21,8 +21,9 @@ fn ledger(dir: &Path) -> Node {
         .expect("ledger node")
 }
 
+/// The model a node uses: its weights (a ledger node keeps no `model_root`, which needs the momentum it does not hold).
 fn model(n: &Node) -> [u8; 32] {
-    n.tip_state().model_root
+    n.tip_state().weights_id
 }
 
 /// The ledger is at the full node's tip, checked (not assumed), with its model.

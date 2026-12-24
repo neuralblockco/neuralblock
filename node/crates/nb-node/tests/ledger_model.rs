@@ -65,8 +65,9 @@ fn serve_pieces(a: &Node, b: &Node, limit: usize) -> usize {
     served
 }
 
+/// The model a node uses: its weights (a ledger node keeps no `model_root`, which needs the momentum it does not hold).
 fn model(n: &Node) -> [u8; 32] {
-    n.tip_state().model_root
+    n.tip_state().weights_id
 }
 
 #[test]

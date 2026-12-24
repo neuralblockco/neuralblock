@@ -403,7 +403,7 @@ fn evaluate_if_due(node: &Node) {
                 }
             }
         }
-        *acc.eval.lock().expect("eval lock") = Some((height, st.model_root, result));
+        *acc.eval.lock().expect("eval lock") = Some((height, st.weights_id, result));
         acc.eval_running.store(false, Ordering::SeqCst);
     });
 }
@@ -538,6 +538,9 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
     map.insert("steps".to_string(), num(st.steps as u64));
     map.insert("height".to_string(), num(node.height() as u64));
     map.insert("model_root".to_string(), Value::String(hex(&st.model_root)));
+    // The weights the model answers with: the fingerprint to compare between nodes (a ledger node keeps no model root,
+    // which needs the momentum it does not hold).
+    map.insert("weights_id".to_string(), Value::String(hex(&st.weights_id)));
     // Whether the model is the tip's: false on a ledger node below its sync point (blocks connected without their
     // model update), whose size, steps and root are then those of an older model.
     map.insert("model_current".to_string(), Value::Bool(!st.assumed));
@@ -568,7 +571,8 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
     if let Some((h, root, Ok(ev))) = access().eval.lock().expect("eval lock").as_ref() {
         let mut e = BTreeMap::new();
         e.insert("height".to_string(), num(*h as u64));
-        e.insert("model_root".to_string(), Value::String(hex(root)));
+        // The weights measured (the fingerprint to compare between nodes; a ledger keeps no model root).
+        e.insert("weights_id".to_string(), Value::String(hex(root)));
         e.insert("suite_hash".to_string(), Value::String(hex(&ev.suite_hash)));
         let milli = |x: f64| Value::Number((x * 1000.0).round() as i64);
         if let Some(b) = ev.scores.bits_per_byte {

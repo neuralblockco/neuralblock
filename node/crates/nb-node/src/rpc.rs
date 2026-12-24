@@ -471,6 +471,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("bits".to_string(), Value::Number(bits as i64));
             let st = node.tip_state();
             map.insert("modelroot".to_string(), Value::String(hex(&st.model_root)));
+            map.insert("weightsid".to_string(), Value::String(hex(&st.weights_id)));
             map.insert("lanes".to_string(), Value::Number(st.lanes() as i64));
             map.insert("stacked".to_string(), Value::Bool(st.stacked));
             map.insert("attempts".to_string(), Value::Number(st.a_total.min(i64::MAX as u64) as i64));
@@ -521,6 +522,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("height".to_string(), Value::Number(node.height_of(&id).unwrap_or(0) as i64));
             map.insert("blockhash".to_string(), Value::String(hex(&id)));
             map.insert("modelroot".to_string(), Value::String(hex(&st.model_root)));
+            map.insert("weightsid".to_string(), Value::String(hex(&st.weights_id)));
             // The weights this node holds for the tip (full and ledger nodes alike; hashes every weight).
             map.insert("weightsroot".to_string(), Value::String(hex(&st.model.weights_root())));
             map.insert("nodekind".to_string(), Value::String(if node.is_ledger() { "ledger" } else { "full" }.into()));
