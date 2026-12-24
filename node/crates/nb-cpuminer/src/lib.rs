@@ -474,13 +474,14 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                     match msg_type {
                         t if ModelChannel::carries(t) => {
                             // New weights mean the tip moved: the current job's parent is no longer the tip, so a
-                            // block found on it could only be a side block. Stop it now, not when the transfer ends.
+                            // block found on it could only be a side block. It goes on share-only now (its attempts
+                            // are shares of the next block's round), not when the transfer ends.
                             // A new bound sum alone does not: on the same tip the current job's attempts are still
                             // shares of the same round and a block found on it is valid, so the device keeps mining
                             // while the sum arrives and is unpacked on the CPU, and the new job replaces it when ready
                             // (stopping here idled the device 10-20 s for every bound sum).
                             if matches!(t, MSG_MODEL_BEGIN | MSG_DELTA_BEGIN) {
-                                retire(shared);
+                                retire_to_shares(shared);
                             }
                             match channel.take(t, payload) {
                                 Ok(Taken::Nothing) => {}
@@ -513,7 +514,7 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                             // As for the frames: only new weights stop the current job; a bound sum is downloaded while
                             // the device keeps mining.
                             if s.kind == SEED_MODEL {
-                                retire(shared);
+                                retire_to_shares(shared);
                             }
                             let have = if s.kind == SEED_MODEL {
                                 channel.model(&s.id).is_some()
@@ -661,6 +662,36 @@ fn retire(shared: &Shared) {
     }
 }
 
+/// The tip moved (new weights are coming): the current job's parent is no longer the tip, so a block found on it would be
+/// a stale sibling, but its attempts are still shares of the round the next block lists (the new tip's round is the
+/// attempts on its parent, which is this job's parent). The job goes on share-only (block target zero) until the next
+/// job is installed: the device keeps working while the new model and bound sum arrive (it idled 10-20 s after every
+/// block, 7% GPU use between blocks).
+fn retire_to_shares(shared: &Shared) {
+    let mut cur = shared.current.lock().expect("current job");
+    let Some(old) = cur.take() else { return };
+    if old.target.0 == [0u8; 32] {
+        *cur = Some(old);
+        return;
+    }
+    let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let unit = Unit {
+        generation,
+        job: old.job.clone(),
+        model: old.model.clone(),
+        dataset: old.dataset.clone(),
+        bsum: old.bsum.clone(),
+        extranonce: old.extranonce.clone(),
+        target: Target([0u8; 32]),
+        share_target: old.share_target,
+        next_nonce: AtomicU64::new(old.next_nonce.load(Ordering::Relaxed)),
+        found: AtomicBool::new(old.found.load(Ordering::Relaxed)),
+        installed: old.installed,
+    };
+    trace_work(&format!("share-only until the next job: job {} at height {}", old.job.id, old.job.height));
+    *cur = Some(Arc::new(unit));
+}
+
 /// Work-service tracing (`NB_TRACE_WORK`): jobs installed and retired, solutions submitted, on stderr.
 pub fn trace_work(what: &str) {
     if std::env::var_os("NB_TRACE_WORK").is_some() {
@@ -747,40 +778,30 @@ fn download(s: &Seeds) -> Result<Got, String> {
     }
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(STALL).build();
     let n = s.urls.len();
-    // Every part at once, each on its own thread (a few parts of 64 MB): the file arrives in the time of its slowest
-    // part, and the device keeps mining meanwhile.
-    let parts: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = s
-            .urls
-            .iter()
-            .enumerate()
-            .map(|(i, url)| {
-                let agent = agent.clone();
-                scope.spawn(move || {
-                    let mut last = String::new();
-                    for attempt in 1..=PART_TRIES {
-                        let fetched = agent.get(url).call().map_err(|e| format!("{url}: {e}")).and_then(|resp| {
-                            let mut part = Vec::new();
-                            resp.into_reader()
-                                .take(PART_MAX + 1)
-                                .read_to_end(&mut part)
-                                .map(|_| part)
-                                .map_err(|e| format!("{url}: {e}"))
-                        });
-                        match fetched {
-                            Ok(part) => return Ok(part),
-                            Err(e) => {
-                                trace_work(&format!("part {} of {n}: try {attempt} failed ({e})", i + 1));
-                                last = e;
-                            }
-                        }
+    // At most `PARALLEL_PARTS` parts at once: a weak link split 16 ways stalled every part (a VPN that paused for a
+    // minute failed parts mid-way); each part retried resumes from its last byte (`fetch_part`).
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<Vec<u8>, String>>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL_PARTS.min(n) {
+            let (agent, next, slots, urls) = (agent.clone(), &next, &slots, &s.urls);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        return;
                     }
-                    Err(last)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a download thread failed".into()))).collect()
+                    let r = fetch_part(&agent, &urls[i], i, n);
+                    *slots[i].lock().expect("download slot") = Some(r);
+                }
+            });
+        }
     });
+    let parts: Vec<Result<Vec<u8>, String>> = slots
+        .into_iter()
+        .map(|m| m.into_inner().expect("download slot").unwrap_or_else(|| Err("a part was not fetched".into())))
+        .collect();
     let mut raw: Vec<u8> = Vec::new();
     for (url, part) in s.urls.iter().zip(parts) {
         let part = part?;
@@ -792,8 +813,46 @@ fn download(s: &Seeds) -> Result<Got, String> {
     assemble(&raw, s.kind, &s.id)
 }
 
-/// A download part fails when no data comes for this long.
-const STALL: Duration = Duration::from_secs(60);
+/// A download part fails when no data comes for this long (some VPNs pause for about a minute).
+const STALL: Duration = Duration::from_secs(120);
+/// Parts downloaded at once.
+const PARALLEL_PARTS: usize = 4;
+
+/// Part `i` of `n` at `url`: `PART_TRIES` tries, each after the first resuming where the last one stopped (an HTTP range
+/// request; a server that answers with the whole part again replaces what was kept). At most `PART_MAX` bytes.
+fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize) -> Result<Vec<u8>, String> {
+    let mut part: Vec<u8> = Vec::new();
+    let mut last = String::new();
+    for attempt in 1..=PART_TRIES {
+        let req = agent.get(url);
+        let req = if part.is_empty() { req } else { req.set("Range", &format!("bytes={}-", part.len())) };
+        match req.call() {
+            Ok(resp) => {
+                // 206: the rest of the part; 200: the whole part (no range support), so start again.
+                if resp.status() != 206 {
+                    part.clear();
+                }
+                let room = PART_MAX + 1 - part.len() as u64;
+                match resp.into_reader().take(room).read_to_end(&mut part) {
+                    Ok(_) => return Ok(part),
+                    Err(e) => {
+                        trace_work(&format!(
+                            "part {} of {n}: try {attempt} stopped after {} bytes ({url}: {e}); resuming",
+                            i + 1,
+                            part.len()
+                        ));
+                        last = format!("{url}: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                trace_work(&format!("part {} of {n}: try {attempt} failed ({url}: {e})", i + 1));
+                last = format!("{url}: {e}");
+            }
+        }
+    }
+    Err(last)
+}
 /// Tries of each part before the miner asks the pool for the frames instead.
 const PART_TRIES: u32 = 3;
 
@@ -935,5 +994,125 @@ mod download_tests {
         longer.extend_from_slice(&frames::frame(MSG_STOP, &[]));
         assert!(assemble(&longer, SEED_MODEL, &id).is_err(), "data after the model");
         assert!(assemble(&raw[..raw.len() - 10], SEED_MODEL, &id).is_err(), "a truncated file");
+    }
+
+    /// How the test server answers.
+    #[derive(Clone, Copy)]
+    enum Serve {
+        /// The first answer to each part stops after half of it (the connection closes); later ones honour `Range`.
+        CutThenResume,
+        /// As `CutThenResume`, but `Range` is ignored: the whole part again (status 200).
+        CutThenWhole,
+        /// Every request for part 1 is refused (404).
+        RefusePart1,
+        /// Plain: every part whole.
+        Plain,
+    }
+
+    /// A one-file HTTP server: `parts` served at `/0` … `/n-1`, answering as `mode`; also the most parts it served at
+    /// once.
+    fn server(parts: Vec<Vec<u8>>, mode: Serve) -> (String, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let parts = Arc::new(parts);
+        let seen: Arc<Mutex<std::collections::HashSet<usize>>> = Arc::default();
+        let (busy, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let peak2 = peak.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming().flatten() {
+                let (parts, seen, busy, peak) = (parts.clone(), seen.clone(), busy.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    let (mut path, mut range) = (String::new(), None::<usize>);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        let l = line.trim_end().to_string();
+                        if l.is_empty() {
+                            break;
+                        }
+                        if let Some(rest) = l.strip_prefix("GET ") {
+                            path = rest.split(' ').next().unwrap_or("").to_string();
+                        }
+                        if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            range = v.trim_end_matches('-').parse().ok();
+                        }
+                        line.clear();
+                    }
+                    // Slow enough that the parts overlap in time (the parallelism is measured).
+                    std::thread::sleep(Duration::from_millis(50));
+                    let i: usize = path.trim_start_matches('/').parse().unwrap_or(usize::MAX);
+                    let mut w = conn;
+                    let Some(body) = parts.get(i) else {
+                        let _ =
+                            w.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    };
+                    let first = seen.lock().unwrap().insert(i);
+                    let refuse = matches!(mode, Serve::RefusePart1) && i == 1;
+                    let cut = first && matches!(mode, Serve::CutThenResume | Serve::CutThenWhole);
+                    if refuse {
+                        let _ =
+                            w.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    } else if let (Some(from), Serve::CutThenResume) = (range, mode) {
+                        let rest = &body[from.min(body.len())..];
+                        let _ = write!(
+                            w,
+                            "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            rest.len()
+                        );
+                        let _ = w.write_all(rest);
+                    } else {
+                        let _ =
+                            write!(w, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                        // A cut: half the body, then the connection closes (a reset or a VPN drop).
+                        let _ = w.write_all(if cut { &body[..body.len() / 2] } else { body });
+                    }
+                    let _ = w.flush();
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (base, peak2)
+    }
+
+    fn model_parts(n: usize) -> (Vec<Vec<u8>>, [u8; 32]) {
+        let state = nb_chain::demo::regtest_state(nb_chain::demo::regtest_params_no_growth(1_800_000_000));
+        let st = state.tip_state();
+        let raw: Vec<u8> = frames::model_frames(&st.model).concat();
+        let size = raw.len().div_ceil(n);
+        (raw.chunks(size).map(<[u8]>::to_vec).collect(), st.model.weights_id())
+    }
+
+    // A slow or unstable link (a VPN that pauses or drops mid-part): a part cut half-way is resumed from its last byte
+    // (or fetched whole again from a server without range support); at most PARALLEL_PARTS parts are fetched at once;
+    // a part the server refuses fails the download (the miner then asks the pool); the result is always the announced
+    // model or nothing.
+    #[test]
+    fn downloads_resume_cut_parts_fetch_few_at_once_and_never_accept_a_wrong_file() {
+        let (parts, id) = model_parts(12);
+        let n = parts.len();
+        for mode in [Serve::Plain, Serve::CutThenResume, Serve::CutThenWhole] {
+            let (base, peak) = server(parts.clone(), mode);
+            let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+            let got = download(&seeds).expect("the model despite cut parts");
+            assert!(matches!(got, Got::Model(i, _) if i == id));
+            assert!(peak.load(Ordering::SeqCst) as usize <= PARALLEL_PARTS, "at most {PARALLEL_PARTS} parts at once");
+        }
+        // A part refused on every try: the download fails (no partial or wrong model is used).
+        let (base, _) = server(parts.clone(), Serve::RefusePart1);
+        let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+        assert!(download(&seeds).is_err());
+        // The parts in the wrong order (a CDN serving stale parts of another layout): refused.
+        let (base, _) = server(parts.iter().rev().cloned().collect(), Serve::Plain);
+        let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+        assert!(download(&seeds).is_err(), "pieces that do not fit are refused");
+        // Another file's id: refused.
+        let (base, _) = server(parts.clone(), Serve::Plain);
+        let seeds = Seeds { kind: SEED_MODEL, id: [7; 32], urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+        assert!(download(&seeds).is_err());
     }
 }

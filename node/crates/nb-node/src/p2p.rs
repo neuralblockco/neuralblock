@@ -243,6 +243,20 @@ impl PeerSet {
             .unwrap_or(0)
     }
 
+    /// How many handshaken peers, counted once per address, report a height above `height` + `margin` (a peer's
+    /// height is its claim from its headers; two of them from different addresses hold the work of a node behind).
+    pub fn peers_ahead(&self, height: u32, margin: u32) -> usize {
+        let peers = self.peers.lock().expect("peer lock");
+        let mut ips: Vec<String> = peers
+            .values()
+            .filter(|e| e.info.handshake && e.info.height > height.saturating_add(margin))
+            .map(|e| e.info.address.rsplit_once(':').map_or(e.info.address.clone(), |(ip, _)| ip.to_string()))
+            .collect();
+        ips.sort();
+        ips.dedup();
+        ips.len()
+    }
+
     /// Whether session `id` said it is a full node.
     pub(crate) fn is_full(&self, id: u64) -> bool {
         self.peers.lock().expect("peer lock").get(&id).is_some_and(|e| e.info.full)
@@ -462,6 +476,19 @@ impl VersionMsg {
 }
 
 /// Locator payload: `count (varint, at most 64) || ids (32 bytes each)`.
+/// Asks every peer for headers and blocks after this node's locator: after the chain was cut back (invalidateblock with
+/// no better branch held), a peer's longer chain is fetched without waiting for its next announcement (before, a node
+/// cut back to an old block stayed there until its sessions were reopened).
+pub(crate) fn ask_all_for_chain(node: &Node) {
+    let magic = node.network().magic;
+    let locator = locator_payload(&node.locator());
+    for cmd in [CMD_GETHEADERS, CMD_GETBLOCKS] {
+        if let Ok(frame) = encode_message(magic, cmd, &locator) {
+            node.peers.broadcast(&frame, None);
+        }
+    }
+}
+
 fn locator_payload(locator: &[[u8; 32]]) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, locator.len() as u64);
@@ -890,10 +917,13 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
             }
             CMD_GETBLOCKS => {
                 let Ok(locator) = parse_locator(&message.payload) else { break };
-                // Only blocks this node checked itself (a syncing ledger node holds unchecked ones). A peer whose next
-                // block is one of those gets none (it would only receive orphans) and syncs from full nodes.
+                // A ledger peer gets only blocks this node checked itself (a syncing ledger node holds unchecked ones;
+                // that peer would only receive orphans) and syncs from full nodes. A full node checks every block it
+                // receives, so it gets them all: refused them, a full node behind a ledger's sync point had no source
+                // when no other full node was online.
                 let mut ids = node.block_ids_after(&locator, 500);
-                if ids.first().is_some_and(|id| !node.may_serve_block(id)) {
+                let full_peer = their_version.as_ref().is_some_and(|v| v.services & SERVICE_FULL != 0);
+                if !full_peer && ids.first().is_some_and(|id| !node.may_serve_block(id)) {
                     ids.clear();
                 }
                 let entries: Vec<(u8, [u8; 32])> = ids.iter().map(|id| (InvKind::Block as u8, *id)).collect();
@@ -934,9 +964,10 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                     if kind == InvKind::Block as u8 {
                         // A block this node will not or cannot send is answered with `notfound`, so the asker never
                         // waits for it.
+                        let full_peer = their_version.as_ref().is_some_and(|v| v.services & SERVICE_FULL != 0);
                         let frame = node
                             .block(&id)
-                            .filter(|_| node.may_serve_block(&id))
+                            .filter(|_| full_peer || node.may_serve_block(&id))
                             .and_then(|b| encode_message(magic, CMD_BLOCK, &b.encode()).ok());
                         match frame {
                             Some(frame) => {

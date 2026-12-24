@@ -228,6 +228,8 @@ pub struct Node {
     /// Stored blocks above the state file that a node with remote replays checks once its verifiers attached
     /// (`connect_deferred`), in chain order.
     pub(crate) deferred: Arc<Mutex<Vec<Block>>>,
+    /// While peers report a chain ahead: the height when the node last moved and when (`catchup::behind`).
+    pub(crate) ahead_progress: Arc<Mutex<Option<(u32, u64)>>>,
     /// What `save_rounds` wrote last: (first round, records, rounds).
     pub(crate) rounds_saved: Arc<Mutex<Option<RoundsMark>>>,
     /// The replay cache and its statistics (the node rules, `crate::replay`).
@@ -554,6 +556,7 @@ impl Node {
             synced_at: Arc::new(crate::sync::read_syncpoint(&config.data_dir).into()),
             committing: Arc::default(),
             rounds_saved: Arc::default(),
+            ahead_progress: Arc::default(),
             deferred: Arc::new(Mutex::new(deferred)),
             replay: Arc::default(),
             submitting: Arc::default(),

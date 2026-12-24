@@ -221,6 +221,8 @@ impl Node {
         self.push_job_to_miners();
         self.announce(InvKind::Block, &[tip], None);
         crate::startup::save_state(self, height, true);
+        // The peers' chains may go on from here: ask for them now.
+        crate::p2p::ask_all_for_chain(self);
         Ok(height)
     }
 

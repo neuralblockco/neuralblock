@@ -577,10 +577,12 @@ impl Node {
             s.target = None;
             return None;
         }
-        if t.progress.elapsed().as_secs() > PIECE_STALL_SECS {
+        let stall =
+            std::env::var("NB_SYNC_PIECE_STALL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(PIECE_STALL_SECS);
+        if t.progress.elapsed().as_secs() >= stall.max(1) {
             let next = t.sources.iter().position(|x| *x == t.from).map(|i| i + 1).unwrap_or(0);
             let Some(&other) = t.sources.get(next) else {
-                trace(&format!("drops sync point {}: no piece for {PIECE_STALL_SECS} s from any source", t.height));
+                trace(&format!("drops sync point {}: no piece for {stall} s from any source", t.height));
                 s.target = None;
                 return None;
             };

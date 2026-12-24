@@ -294,6 +294,18 @@ impl GpuEvaluator {
             inner.ws = None; // the old buffers are freed before the new ones are allocated
             inner.ws2 = None;
             inner.model = None;
+            // Resident rounds of another profile (the model grew: a stack or a lane split) can never be used again, and
+            // each holds a model, a bound sum and a workspace: freed first (testnet: after the stack a 24 GB card ran out
+            // of memory with the old profile's rounds still resident).
+            let before = inner.rounds.len();
+            inner.rounds.retain(|r| r.model.read().is_ok_and(|g| g.profile().hash() == profile.hash()));
+            if inner.rounds.len() != before {
+                eprintln!(
+                    "{}: {} resident round(s) of the previous model freed for the new one",
+                    self.device.label(),
+                    before - inner.rounds.len()
+                );
+            }
             let mut batch = batch_that_fits(profile, self.device.index, 1, self.max_batch, self.reserve);
             if batch == 0 && !inner.rounds.is_empty() {
                 // The resident round sums leave no room for the general model: they give way (logged once), and
@@ -591,6 +603,10 @@ impl Evaluator for GpuEvaluator {
             Some(at) => at,
             None => {
                 inner.rounds.retain(|s| s.book.round != *round);
+                // Rounds of another profile first (see `workspace_for`): never usable again, and the new round needs
+                // their memory.
+                let profile_hash = state.profile().hash();
+                inner.rounds.retain(|r| r.model.read().is_ok_and(|g| g.profile().hash() == profile_hash));
                 while inner.rounds.len() >= RESIDENT_ROUNDS {
                     inner.rounds.pop_front();
                 }

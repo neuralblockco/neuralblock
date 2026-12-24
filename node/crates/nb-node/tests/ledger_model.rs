@@ -1,0 +1,135 @@
+//! A ledger node's model follows the chain (the node rules): after it installs the weights of its sync point, its
+//! model is the full node's at every height, also when blocks keep coming during the download and when the full node
+//! that offered the sync point restarts in the middle of it (testnet: the only full node restarted several times and the
+//! ledger answered askmodel with a model 26 blocks old). Until the weights are installed, the tip is assumed and the
+//! node says so.
+//!
+//! Own test binary: it shortens the piece stall through an environment variable.
+
+mod common;
+
+use std::path::Path;
+
+use common::{Builder, open_with, temp_dir, test_network};
+use nb_chain::Block;
+use nb_node::Node;
+use nb_node::node::BlockOutcome;
+
+fn payload(frame: &[u8]) -> Vec<u8> {
+    frame[24..].to_vec()
+}
+
+fn ledger(dir: &Path) -> Node {
+    Node::open(nb_node::NodeConfig {
+        network: test_network(),
+        data_dir: dir.to_path_buf(),
+        verify_pow: true,
+        ledger: true,
+    })
+    .expect("ledger node")
+}
+
+fn chain(n: usize) -> Vec<Block> {
+    let mut b = Builder::new();
+    b.state.verify_pow = true;
+    b.shares = 3;
+    b.blocks(n, 600)
+}
+
+fn full_with(dir: &Path, blocks: &[Block]) -> Node {
+    let a = open_with(dir, test_network(), true);
+    for b in blocks {
+        assert!(matches!(a.accept_block(b.clone()), Ok(BlockOutcome::Connected { .. })));
+    }
+    a
+}
+
+/// Serves `b`'s next piece requests from `a`, at most `limit` pieces; how many were served.
+fn serve_pieces(a: &Node, b: &Node, limit: usize) -> usize {
+    let mut served = 0;
+    while served < limit {
+        let Some((_, frames)) = b.sync_piece_requests() else { break };
+        if frames.is_empty() {
+            break;
+        }
+        for f in frames.iter().take(limit - served) {
+            match a.serve_getwsnappc(&payload(f)) {
+                Some(reply) => {
+                    let _ = b.take_wsnappc(&payload(&reply));
+                    served += 1;
+                }
+                None => return served,
+            }
+        }
+    }
+    served
+}
+
+fn model(n: &Node) -> [u8; 32] {
+    n.tip_state().model_root
+}
+
+#[test]
+fn the_ledger_model_is_the_full_nodes_after_blocks_during_the_download_and_a_restart_of_the_offerer() {
+    let blocks = chain(9);
+
+    // 1. Blocks keep coming during the download: the sync point is installed and the model then follows every block.
+    let (da, db) = (temp_dir("lm-a"), temp_dir("lm-b"));
+    let a = full_with(&da, &blocks[..6]);
+    let b = ledger(&db);
+    assert!(b.sync_request(1, 1_000, false).is_some());
+    assert!(b.take_wsnapinfo(&payload(&a.serve_getwsnap().unwrap()), 1));
+    for blk in &blocks[..6] {
+        let _ = b.accept_block(blk.clone());
+    }
+    assert!(b.tip_state().assumed, "below the sync point the tip is assumed (the model is not the tip's)");
+    assert_eq!(serve_pieces(&a, &b, 1), 1, "the first piece arrives");
+    // A new block on the network meanwhile.
+    assert!(matches!(a.accept_block(blocks[6].clone()), Ok(BlockOutcome::Connected { .. })));
+    let _ = b.accept_block(blocks[6].clone());
+    // The rest of the pieces (the full node still serves the offer it made).
+    serve_pieces(&a, &b, usize::MAX);
+    let _ = b.accept_block(blocks[6].clone());
+    assert!(!b.tip_state().assumed, "the weights are installed");
+    assert_eq!(b.height(), a.height(), "the ledger reached the full node's tip");
+    assert_eq!(model(&b), model(&a), "the ledger's model is the full node's");
+    for blk in &blocks[7..] {
+        a.accept_block(blk.clone()).expect("full node");
+        b.accept_block(blk.clone()).expect("ledger node");
+        assert_eq!(model(&b), model(&a), "the model follows every block after the sync point");
+    }
+    drop((a, b));
+
+    // 2. The full node that offered the sync point restarts mid-download (its offer is gone): the ledger drops the
+    //    stalled sync point, asks again, installs the new offer, and its model is the full node's.
+    // SAFETY: this test binary runs this one test; nothing reads the environment concurrently.
+    unsafe { std::env::set_var("NB_SYNC_PIECE_STALL_SECS", "1") };
+    let (dc, dd) = (temp_dir("lm-c"), temp_dir("lm-d"));
+    let c = full_with(&dc, &blocks[..6]);
+    let d = ledger(&dd);
+    assert!(d.sync_request(1, 1_000, false).is_some());
+    assert!(d.take_wsnapinfo(&payload(&c.serve_getwsnap().unwrap()), 1));
+    for blk in &blocks[..6] {
+        let _ = d.accept_block(blk.clone());
+    }
+    assert_eq!(serve_pieces(&c, &d, 1), 1);
+    drop(c);
+    let c = open_with(&dc, test_network(), true);
+    assert_eq!(serve_pieces(&c, &d, usize::MAX), 0, "the restarted node no longer holds the old offer");
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    assert!(d.sync_piece_requests().is_none());
+    assert_eq!(d.sync_height(), None, "the stalled sync point is dropped");
+    // Asked again (another session: the first is still within its ask window), the restarted node's offer is taken.
+    let ask = d.sync_request(2, 0, true).expect("a stuck ledger asks again");
+    assert!(!ask.is_empty());
+    assert!(d.take_wsnapinfo(&payload(&c.serve_getwsnap().unwrap()), 2));
+    serve_pieces(&c, &d, usize::MAX);
+    assert!(!d.tip_state().assumed, "the new offer's weights are installed");
+    assert_eq!(model(&d), model(&c), "and the ledger's model is the full node's");
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("NB_SYNC_PIECE_STALL_SECS") };
+    drop((c, d));
+    for dir in [da, db, dc, dd] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
