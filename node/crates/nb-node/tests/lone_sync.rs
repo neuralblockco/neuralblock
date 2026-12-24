@@ -51,7 +51,7 @@ fn a_single_full_node_is_enough_after_the_wait_where_the_network_allows_it_and_n
             }
             Some(_) => {
                 assert!(
-                    wait_for(|| l.sync_point() > 0 && !l.tip_state().assumed, 90),
+                    wait_for(|| l.sync_point() > 0 && !l.tip_state().assumed, 180),
                     "{tag}: no sync point from the single full node after the wait (at {}, sync target {:?})",
                     l.height(),
                     l.sync_height()

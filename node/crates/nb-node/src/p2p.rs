@@ -1327,7 +1327,7 @@ fn ledger_block_worker(
         // Bitcoin Core's stall detection is a timer on progress in the same way.
         let mut last_tick = std::time::Instant::now();
         // `NB_CHECK_DELAY_MS`: a pause before each received block's check, as on the full node's worker (tests and
-        // drills; unset: none).
+        // drills; unset: none), while no sync point is pending.
         let delay = std::env::var("NB_CHECK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
         loop {
             // `retried`: a kept block tried again at a tick (it arrives unsolicited, but its successors are still to come).
@@ -1337,7 +1337,8 @@ fn ledger_block_worker(
             };
             let (block, solicited, retried) = match got {
                 Ok((b, s)) => {
-                    if let Some(ms) = delay {
+                    // (Not below a pending sync point: those blocks are connected without their checks.)
+                    if let Some(ms) = delay.filter(|_| node.sync_height().is_none()) {
                         thread::sleep(std::time::Duration::from_millis(ms));
                     }
                     (b, s, false)
