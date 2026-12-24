@@ -166,13 +166,13 @@ pub fn load_pinned(
     ))
 }
 
-/// `SYNC_LONE_AFTER` of a network: on testnet, a ledger node that has heard a sync point from one network group only
-/// for this long takes it (the testnet has often had a single full node; checking every block on a CPU took about
-/// 12 hours). `None` on mainnet: there, `SYNC_MIN_SOURCES` distinct groups are always required.
+/// `SYNC_LONE_AFTER` of a network: a ledger node that has heard a sync point from one network group only for this long
+/// takes it (the testnet has often had a single full node, and a mainnet will at its start: checking every block on a
+/// CPU took about 12 hours at height 853). `None` on regtest, whose `SYNC_MIN_SOURCES` is 1.
 pub fn sync_lone_after_secs(network: Network) -> Option<u64> {
     match network {
-        Network::Testnet => Some(600),
-        Network::Mainnet | Network::Regtest => None,
+        Network::Mainnet | Network::Testnet => Some(600),
+        Network::Regtest => None,
     }
 }
 
@@ -249,7 +249,7 @@ pub struct NetworkParams {
     /// ledger node takes it (the node rules).
     pub sync_min_sources: usize,
     /// `SYNC_LONE_AFTER`: after this many seconds with a plausible sync point offered by one network group only, a
-    /// ledger node takes it (testnet only; `None`: never, `sync_min_sources` groups are required).
+    /// ledger node takes it (`None`: never, `sync_min_sources` groups are required).
     pub sync_lone_after_secs: Option<u64>,
     /// The release's checkpoints, (height, block id), ascending (node policy, the node rules): a block at a checkpoint
     /// height must be that block, no branch may fork below the last one once the node has passed it, and a node below

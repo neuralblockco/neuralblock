@@ -503,8 +503,8 @@ impl Node {
         // Past the node's own spacing, only an offer that independent full nodes agree on (at least two groups).
         let needed =
             if plausible { self.network.sync_min_sources.max(1) } else { self.network.sync_min_sources.max(2) };
-        // Testnet only: a plausible offer heard from too few groups for `sync_lone_after_secs` is taken (often a single
-        // full node there). The weights are still checked against the chain's commitment before they are installed.
+        // A plausible offer heard from too few groups for `sync_lone_after_secs` is taken (a single full node in reach:
+        // often on the testnet, and at a network's start). The weights are still checked against the chain's commitment before they are installed.
         let mut lone = false;
         if groups < needed && !anchored {
             let wait = self.network.sync_lone_after_secs.filter(|_| plausible);

@@ -1,7 +1,7 @@
-//! With a single full node in reach (one network group), a new ledger node on a network that allows it (testnet's
-//! `sync_lone_after_secs`) takes that node's sync point after the wait instead of checking every block (about 12 hours
-//! on a CPU at the testnet's height); where it is not allowed (mainnet: `None`) it never takes a sync point from one
-//! group. The ledger's checks are slowed down (`NB_CHECK_DELAY_MS`) as on a CPU, and the ask window and the wait are
+//! With a single full node in reach (one network group), a new ledger node takes that node's sync point after the wait
+//! (`sync_lone_after_secs`, mainnet and testnet: a single full node is often all there is on the testnet, and at a
+//! network's start) instead of checking every block (about 12 hours on a CPU at the testnet's height); with no wait
+//! configured (`None`) it never takes a sync point from one group. The ledger's checks are slowed down (`NB_CHECK_DELAY_MS`) as on a CPU, and the ask window and the wait are
 //! shortened.
 
 mod common;
@@ -32,7 +32,7 @@ fn a_single_full_node_is_enough_after_the_wait_where_the_network_allows_it_and_n
     x.shares = 3;
     let blocks = x.blocks(40, 600);
 
-    for (lone, tag) in [(None, "mainnet-like"), (Some(5), "testnet-like")] {
+    for (lone, tag) in [(None, "two-groups-only"), (Some(5), "lone-after-wait")] {
         let (da, dl) = (temp_dir(&format!("lone-a-{tag}")), temp_dir(&format!("lone-l-{tag}")));
         let a = open_with(&da, network(lone), true);
         for b in &blocks {

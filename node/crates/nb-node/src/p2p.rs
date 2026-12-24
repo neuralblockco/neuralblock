@@ -1373,7 +1373,7 @@ fn ledger_block_worker(
                     // again; nothing else would on a quiet chain (testnet: a ledger node stayed assumed at 853 with
                     // the model of 826 after its sync point was dropped, through restarts, until a block came).
                     let assumed_idle = node.tip_state().assumed && node.sync_height().is_none();
-                    // And while a sync point heard from one network group waits out `sync_lone_after_secs` (testnet).
+                    // And while a sync point heard from one network group waits out `sync_lone_after_secs`.
                     let lone = node.sync_lone_waiting();
                     if far_behind || assumed_idle || lone || unavailable_since.is_some_and(|t| t.elapsed() >= STALE) {
                         // Stuck (old blocks whose chunks or updates no peer holds): join through a sync point.
