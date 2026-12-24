@@ -122,10 +122,38 @@ fn the_ledger_model_is_the_full_nodes_after_blocks_during_the_download_and_a_res
     serve_pieces(&c, &d, usize::MAX);
     assert!(!d.tip_state().assumed, "the new offer's weights are installed");
     assert_eq!(model(&d), model(&c), "and the ledger's model is the full node's");
+    drop((c, d));
+
+    // 3. As on the testnet: the sync point is dropped (its source restarted mid-download), the tip stays assumed, and
+    //    no new block comes. Over P2P, with nothing else happening, the ledger asks again by itself and installs.
+    let (de, df) = (temp_dir("lm-e"), temp_dir("lm-f"));
+    let e = full_with(&de, &blocks[..6]);
+    let f = ledger(&df);
+    assert!(f.sync_request(99, 1_000, false).is_some());
+    assert!(f.take_wsnapinfo(&payload(&e.serve_getwsnap().unwrap()), 99));
+    for blk in &blocks[..6] {
+        let _ = f.accept_block(blk.clone());
+    }
+    assert_eq!(serve_pieces(&e, &f, 1), 1);
+    drop(e);
+    let e = open_with(&de, test_network(), true);
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    assert!(f.sync_piece_requests().is_none());
+    assert_eq!(f.sync_height(), None, "the stalled sync point is dropped");
+    assert!(f.tip_state().assumed, "and the tip stays assumed");
+    let h = e.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    f.connect_peer(h.addr).expect("connect");
+    assert!(
+        common::wait_for(|| !f.tip_state().assumed && model(&f) == model(&e), 90),
+        "a ledger with an assumed tip and no new block asks again and installs (assumed {}, sync target {:?})",
+        f.tip_state().assumed,
+        f.sync_height()
+    );
+    assert_eq!(f.height(), 6, "no new block was needed");
     // SAFETY: as above.
     unsafe { std::env::remove_var("NB_SYNC_PIECE_STALL_SECS") };
-    drop((c, d));
-    for dir in [da, db, dc, dd] {
+    drop((h, e, f));
+    for dir in [da, db, dc, dd, de, df] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

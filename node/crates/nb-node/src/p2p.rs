@@ -1360,7 +1360,12 @@ fn ledger_block_worker(
                     } else {
                         gap_seen = None;
                     }
-                    if far_behind || unavailable_since.is_some_and(|t| t.elapsed() >= STALE) {
+                    // An assumed tip with no sync point pending: the weights of the tip were never installed (a sync
+                    // point dropped for want of pieces, then no new block came), so the model is an old one. Ask
+                    // again; nothing else would on a quiet chain (testnet: a ledger node stayed assumed at 853 with
+                    // the model of 826 after its sync point was dropped, through restarts, until a block came).
+                    let assumed_idle = node.tip_state().assumed && node.sync_height().is_none();
+                    if far_behind || assumed_idle || unavailable_since.is_some_and(|t| t.elapsed() >= STALE) {
                         // Stuck (old blocks whose chunks or updates no peer holds): join through a sync point.
                         if node.peers.is_full(peer_id)
                             && let Some(f) = node.sync_request(peer_id, 0, true)
