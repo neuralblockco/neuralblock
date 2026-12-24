@@ -61,7 +61,7 @@ fn files_stay_at_and_below_the_tip_and_one_deep_through_a_long_chain() {
     for (i, b) in blocks.iter().enumerate() {
         node.accept_block(b.clone()).expect("accept");
         let h = (i + 1) as u32;
-        if h % 12 == 0 && h >= 48 {
+        if h.is_multiple_of(12) && h >= 48 {
             let files = heights(&dir);
             assert!(files.iter().all(|(_, x)| *x <= h), "at {h}: {files:?}");
             let low = files.iter().map(|(_, x)| *x).min().unwrap();

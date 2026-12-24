@@ -781,8 +781,7 @@ fn download(s: &Seeds) -> Result<Got, String> {
     // At most `PARALLEL_PARTS` parts at once: a weak link split 16 ways stalled every part (a VPN that paused for a
     // minute failed parts mid-way); each part retried resumes from its last byte (`fetch_part`).
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<Result<Vec<u8>, String>>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<PartSlot> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..PARALLEL_PARTS.min(n) {
             let (agent, next, slots, urls) = (agent.clone(), &next, &slots, &s.urls);
@@ -812,6 +811,9 @@ fn download(s: &Seeds) -> Result<Got, String> {
     }
     assemble(&raw, s.kind, &s.id)
 }
+
+/// One part's result, filled by the download thread that fetched it.
+type PartSlot = std::sync::Mutex<Option<Result<Vec<u8>, String>>>;
 
 /// A download part fails when no data comes for this long (some VPNs pause for about a minute).
 const STALL: Duration = Duration::from_secs(120);
