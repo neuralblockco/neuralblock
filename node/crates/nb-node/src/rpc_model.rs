@@ -190,6 +190,9 @@ struct Access {
     /// The last measurement: the height and model root it was made on.
     eval: Mutex<Option<LastEval>>,
     eval_running: AtomicBool,
+    /// Bits per byte of the genesis model on the suite (the untrained reference), by suite hash: measured once with the
+    /// first evaluation and kept in `eval-baseline.txt` in the data directory.
+    baseline: Mutex<Option<([u8; 32], f64)>>,
 }
 
 /// The last measurement: height, model root and result.
@@ -304,6 +307,7 @@ pub fn configure(cfg: AccessConfig) {
         turn: Mutex::new(()),
         eval: Mutex::new(None),
         eval_running: AtomicBool::new(false),
+        baseline: Mutex::new(None),
     });
 }
 
@@ -315,6 +319,7 @@ fn access() -> &'static Access {
         turn: Mutex::new(()),
         eval: Mutex::new(None),
         eval_running: AtomicBool::new(false),
+        baseline: Mutex::new(None),
     })
 }
 
@@ -359,6 +364,11 @@ fn level_text() -> (String, String) {
 fn evaluate_if_due(node: &Node) {
     let acc = access();
     let (Some(suite), Some(_)) = (acc.cfg.eval_suite.clone(), acc.tokenizer.get()) else { return };
+    // Never a measurement of an older model (a ledger node below its sync point): it measured block 826's model at
+    // block 852 and reported it as the tip's.
+    if node.tip_state().assumed {
+        return;
+    }
     let height = node.height();
     let due = match acc.eval.lock().expect("eval lock").as_ref() {
         None => true,
@@ -368,11 +378,32 @@ fn evaluate_if_due(node: &Node) {
         return;
     }
     let st = node.tip_state();
+    let genesis = node.network().chain.genesis_state(&node.network().genesis.header);
+    let dir = node.data_dir.clone();
     std::thread::spawn(move || {
         let acc = access();
-        let result = Model::new(st.model.clone(), 0)
-            .and_then(|m| nb_infer::eval::evaluate(&m, acc.tokenizer.get().expect("tokenizer"), &suite));
-        *acc.eval.lock().expect("eval lock") = Some((height, st.model_root, result));
+        let tok = acc.tokenizer.get().expect("tokenizer");
+        let result = Model::new(st.model.clone(), 0).and_then(|m| nb_infer::eval::evaluate(&m, tok, &suite));
+        // The untrained reference, once per suite: the genesis model on the same suite (kept on disk).
+        if let Ok(ev) = &result {
+            let known = acc.baseline.lock().expect("baseline lock").is_some_and(|(h, _)| h == ev.suite_hash)
+                || read_baseline(&dir, &ev.suite_hash)
+                    .inspect(|b| {
+                        *acc.baseline.lock().expect("baseline lock") = Some((ev.suite_hash, *b));
+                    })
+                    .is_some();
+            if !known {
+                let g = genesis.model.clone();
+                if let Ok(Some(b)) = Model::new(g, 0)
+                    .and_then(|m| nb_infer::eval::evaluate(&m, tok, &suite))
+                    .map(|e| e.scores.bits_per_byte)
+                {
+                    write_baseline(&dir, &ev.suite_hash, b);
+                    *acc.baseline.lock().expect("baseline lock") = Some((ev.suite_hash, b));
+                }
+            }
+        }
+        *acc.eval.lock().expect("eval lock") = Some((height, st.weights_id, result));
         acc.eval_running.store(false, Ordering::SeqCst);
     });
 }
@@ -430,6 +461,15 @@ pub(crate) fn askmodel(node: &Node, params: &[Value]) -> Result<Value, RpcError>
     let _leave = Leave;
     let _turn = acc.turn.lock().expect("turn lock");
     let st = node.tip_state();
+    // A ledger node below its sync point connects blocks without their model update: its model is an older one. It
+    // says so instead of answering with that model (the wallet's answers came from a model hundreds of steps old).
+    if st.assumed {
+        return Err(RpcError::new(
+            -32603,
+            "the model on this node is still syncing (the weights of its sync point are not installed yet); try again \
+             shortly or ask a node that has synced",
+        ));
+    }
     let height = node.height_of(&node.tip_id()).unwrap_or_else(|| node.height());
     if let Some(h) = field("height").and_then(Value::as_i64)
         && h != height as i64
@@ -498,6 +538,12 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
     map.insert("steps".to_string(), num(st.steps as u64));
     map.insert("height".to_string(), num(node.height() as u64));
     map.insert("model_root".to_string(), Value::String(hex(&st.model_root)));
+    // The weights the model answers with: the fingerprint to compare between nodes (a ledger node keeps no model root,
+    // which needs the momentum it does not hold).
+    map.insert("weights_id".to_string(), Value::String(hex(&st.weights_id)));
+    // Whether the model is the tip's: false on a ledger node below its sync point (blocks connected without their
+    // model update), whose size, steps and root are then those of an older model.
+    map.insert("model_current".to_string(), Value::Bool(!st.assumed));
     let mut next = BTreeMap::new();
     match st.pending {
         Some(p) => {
@@ -525,11 +571,18 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
     if let Some((h, root, Ok(ev))) = access().eval.lock().expect("eval lock").as_ref() {
         let mut e = BTreeMap::new();
         e.insert("height".to_string(), num(*h as u64));
-        e.insert("model_root".to_string(), Value::String(hex(root)));
+        // The weights measured (the fingerprint to compare between nodes; a ledger keeps no model root).
+        e.insert("weights_id".to_string(), Value::String(hex(root)));
         e.insert("suite_hash".to_string(), Value::String(hex(&ev.suite_hash)));
         let milli = |x: f64| Value::Number((x * 1000.0).round() as i64);
         if let Some(b) = ev.scores.bits_per_byte {
             e.insert("bits_per_byte_milli".to_string(), milli(b));
+        }
+        // The genesis model on the same suite: the untrained reference the result is compared with.
+        if let Some((h, b)) = *access().baseline.lock().expect("baseline lock")
+            && h == ev.suite_hash
+        {
+            e.insert("baseline_bits_per_byte_milli".to_string(), milli(b));
         }
         if let Some(q) = ev.scores.quiz {
             e.insert("quiz_permille".to_string(), milli(q));
@@ -552,6 +605,19 @@ pub(crate) fn getmodelstats(node: &Node) -> Result<Value, RpcError> {
         map.insert("evaluation".to_string(), Value::Object(e));
     }
     Ok(Value::Object(map))
+}
+
+/// The baseline file: `<suite hash hex> <bits per byte>`.
+const BASELINE_FILE: &str = "eval-baseline.txt";
+
+fn read_baseline(dir: &std::path::Path, suite: &[u8; 32]) -> Option<f64> {
+    let text = std::fs::read_to_string(dir.join(BASELINE_FILE)).ok()?;
+    let (h, b) = text.trim().split_once(' ')?;
+    (h == hex(suite)).then(|| b.parse().ok()).flatten()
+}
+
+fn write_baseline(dir: &std::path::Path, suite: &[u8; 32], bpb: f64) {
+    let _ = std::fs::write(dir.join(BASELINE_FILE), format!("{} {bpb}\n", hex(suite)));
 }
 
 #[cfg(test)]

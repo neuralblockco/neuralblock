@@ -28,10 +28,24 @@ const STATE_FILE: &str = "state.dat";
 /// `MAX_REORG` (12) blocks, so it never goes below the previous checkpoint: when it replaces the block of `state.dat`,
 /// the next start loads `state.prev.dat` instead of replaying the chain from genesis.
 const PREV_FILE: &str = "state.prev.dat";
+/// An older state file, at least `MAX_DEEP_REORG` blocks below the newest: a rewind below both newer files (an
+/// `invalidateblock` or a deep reorganisation) loads it instead of replaying from genesis (testnet: a rewind to 756 left
+/// both files at 780 and 792, on the abandoned branch).
+const DEEP_FILE: &str = "state.deep.dat";
+/// The deep file before the last one: between them there is always a file at least `MAX_DEEP_REORG` below the tip.
+const DEEP2_FILE: &str = "state.deep2.dat";
 /// The state files, newest first.
-const STATE_FILES: [&str; 2] = [STATE_FILE, PREV_FILE];
-/// One write at a time, as two would share the temporary file.
-static WRITING: Mutex<()> = Mutex::new(());
+const STATE_FILES: [&str; 4] = [STATE_FILE, PREV_FILE, DEEP_FILE, DEEP2_FILE];
+/// One write at a time, as two would share the temporary file; holds the order number of the last snapshot written.
+static WRITING: Mutex<u64> = Mutex::new(0);
+/// Order numbers of snapshots, taken under the node lock: a write of a snapshot older than the last one written is
+/// dropped (a slow write finishing after a newer one), whatever the heights (after a rewind the newer snapshot is lower).
+static SNAPSHOT_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The order number of a snapshot taken now (under the node lock).
+pub(crate) fn snapshot_order() -> u64 {
+    SNAPSHOT_ORDER.fetch_add(1, Ordering::SeqCst)
+}
 
 /// The height the state file `name` of `dir` names, when there is one.
 fn file_height(dir: &Path, name: &str) -> Option<u32> {
@@ -234,15 +248,17 @@ pub(crate) fn write_state(dir: &Path, state: &ChainState) {
         return;
     }
     if let Ok(snap) = state.snapshot() {
-        write_snapshot_file(dir, &snap);
+        write_snapshot_file(dir, &snap, snapshot_order());
     }
 }
 
-/// Writes a taken snapshot as the state file (as `write_state`). One write at a time; an older checkpoint's write that
-/// finishes after a newer one is not renamed over it.
-pub(crate) fn write_snapshot_file(dir: &Path, snap: &nb_chain::state::Snapshot) {
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if file_height(dir, STATE_FILE).is_some_and(|h| h > snap.height()) {
+/// Writes a taken snapshot (order number `order`, from `snapshot_order` when it was taken) as the state file. One write
+/// at a time; a snapshot taken before the last one written is dropped. The files rotate: the newest is `state.dat`, the
+/// one it replaces `state.prev.dat`, and `state.deep.dat` keeps one at least `MAX_DEEP_REORG` blocks below. Files at or
+/// above the new height belong to a branch the node left (the snapshot is of its tip) and are replaced, not kept.
+pub(crate) fn write_snapshot_file(dir: &Path, snap: &nb_chain::state::Snapshot, order: u64) {
+    let mut last = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if order < *last {
         return;
     }
     let tmp = dir.join("state.dat.tmp");
@@ -256,12 +272,30 @@ pub(crate) fn write_snapshot_file(dir: &Path, snap: &nb_chain::state::Snapshot) 
         let _ = fs::remove_file(&tmp);
         return;
     }
-    // The file of an earlier checkpoint becomes the previous one; a file of the same height (written before a
-    // reorganisation replaced that block) is simply replaced.
-    if file_height(dir, STATE_FILE).is_some_and(|h| h < snap.height()) {
+    let h = snap.height();
+    // Files at or above the new height are of a branch the node left: removed.
+    for name in STATE_FILES {
+        if file_height(dir, name).is_some_and(|x| x >= h) {
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
+    // The previous file is about to be replaced: kept as the deep one when that is missing or more than twice
+    // `MAX_DEEP_REORG` old (the deep one before goes to `state.deep2.dat`), so some file stays at least
+    // `MAX_DEEP_REORG` below the tip whatever the rewind.
+    if file_height(dir, PREV_FILE).is_some() && file_height(dir, STATE_FILE).is_some() {
+        let stale = h.saturating_sub(2 * nb_chain::params::MAX_DEEP_REORG);
+        if file_height(dir, DEEP_FILE).is_none_or(|d| d < stale) {
+            if file_height(dir, DEEP_FILE).is_some() {
+                let _ = fs::rename(dir.join(DEEP_FILE), dir.join(DEEP2_FILE));
+            }
+            let _ = fs::rename(dir.join(PREV_FILE), dir.join(DEEP_FILE));
+        }
+    }
+    if file_height(dir, STATE_FILE).is_some() {
         let _ = fs::rename(dir.join(STATE_FILE), dir.join(PREV_FILE));
     }
     let _ = fs::rename(&tmp, dir.join(STATE_FILE));
+    *last = order;
     #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
@@ -285,10 +319,10 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
         if inner.state.height() != height {
             return;
         }
-        (inner.store.dir().to_path_buf(), inner.state.snapshot())
+        (inner.store.dir().to_path_buf(), inner.state.snapshot().map(|s| (s, snapshot_order())))
     };
-    if let Ok(snap) = snap {
-        write_snapshot_file(&dir, &snap);
+    if let Ok((snap, order)) = snap {
+        write_snapshot_file(&dir, &snap, order);
     }
 }
 

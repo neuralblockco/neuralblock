@@ -336,6 +336,14 @@ pub fn run(args: &[String]) -> i32 {
     }
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), options.color));
+    // A full node without a GPU (and without remote verifiers) checks every listed share on the CPU: on a chain whose
+    // blocks list thousands of shares that takes hours, and the node looked stuck at this line. Say so, and the way out.
+    if !options.ledger && configured.chain.evaluator.is_none() && options.network != Network::Regtest {
+        log.note(
+            "full node without a GPU: every listed share is checked on the CPU, which takes hours on this chain; to follow \
+             the chain and use a wallet, run a ledger node (--ledger); to check on a GPU, use the CUDA build with --gpu 0",
+        );
+    }
     log.note("opening the stored chain: the blocks after the saved state are checked again, every block without one");
     let replay = std::time::Instant::now();
     let node = match Node::open(NodeConfig {

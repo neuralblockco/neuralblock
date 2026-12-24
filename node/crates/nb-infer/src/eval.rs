@@ -107,12 +107,49 @@ fn bits_per_byte(model: &Model, tok: &Tokenizer, path: &Path, records: usize) ->
     if bytes.is_empty() || !bytes.len().is_multiple_of(rec) {
         return Err(format!("{}: not a lane file of context {t}", path.display()));
     }
+    // Records are independent: measured on every core at once (one record at a time took 40 minutes for 64 records of
+    // a 141M-parameter model on one core). Summed in record order, so the result does not depend on the thread count.
+    let recs: Vec<&[u8]> = bytes.chunks_exact(rec).take(records).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(recs.len().max(1));
+    let per_record: Vec<Result<(f64, usize), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|k| {
+                let recs = &recs;
+                scope.spawn(move || {
+                    recs.iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % threads == k)
+                        .map(|(i, r)| {
+                            let ids: Vec<u32> = r[..2 * (t + 1)]
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|b| u16::from_le_bytes(*b) as u32)
+                                .collect();
+                            let lp = model.log_probs(&ids)?;
+                            let bits = -lp.iter().map(|&x| x as f64).sum::<f64>() / std::f64::consts::LN_2;
+                            Ok((i, (bits, tok.byte_len(&ids[1..]))))
+                        })
+                        .collect::<Vec<Result<(usize, (f64, usize)), String>>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<Option<Result<(f64, usize), String>>> = (0..recs.len()).map(|_| None).collect();
+        for h in handles {
+            for r in h.join().unwrap_or_else(|_| vec![Err("a measurement thread failed".into())]) {
+                match r {
+                    Ok((i, v)) => all[i] = Some(Ok(v)),
+                    Err(e) => return vec![Err(e)],
+                }
+            }
+        }
+        all.into_iter().map(|x| x.unwrap_or_else(|| Err("a record was not measured".into()))).collect()
+    });
     let (mut bits, mut nbytes) = (0f64, 0usize);
-    for r in bytes.chunks_exact(rec).take(records) {
-        let ids: Vec<u32> = r[..2 * (t + 1)].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32).collect();
-        let lp = model.log_probs(&ids)?;
-        bits -= lp.iter().map(|&x| x as f64).sum::<f64>() / std::f64::consts::LN_2;
-        nbytes += tok.byte_len(&ids[1..]);
+    for r in per_record {
+        let (b, n) = r?;
+        bits += b;
+        nbytes += n;
     }
     if nbytes == 0 {
         return Err("the held-out records hold no text".into());

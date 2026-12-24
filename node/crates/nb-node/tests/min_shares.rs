@@ -189,3 +189,44 @@ fn records_of_rounds_that_are_not_current_are_not_read_back() {
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn simulation_rounds_of_every_length_never_leave_the_node_without_a_valid_job() {
+    // 24 rounds: short (exempt), full, long, late; the round's shares arrive after the block. Before they arrive the job
+    // is share-only on a sibling (or a block job when the round is exempt); after, a job on the tip lists at least the
+    // minimum. At no point is there no job.
+    let spacings: [u64; 24] = [
+        600, 130, 60, 600, 900, 30, 600, 240, 600, 610, 125, 600, 45, 600, 300, 600, 119, 600, 600, 200, 600, 70, 600,
+        600,
+    ];
+    let total: u64 = spacings.iter().sum();
+    let dir = temp_dir("min-sim");
+    let node = open_with(&dir, net(), false);
+    let mut b = Builder::with(net());
+    b.shares = 40;
+    // Start far enough back that every block stays within the future limit.
+    let start = now().saturating_sub(total + 600 * 4 + 120);
+    let mut first = Vec::new();
+    for i in 0..4 {
+        let gap = if i == 0 { start.saturating_sub(b.state.tip_time()).max(1) } else { 600 };
+        first.push(b.next(gap));
+    }
+    for blk in &first {
+        node.accept_block(blk.clone()).expect("accept");
+    }
+    for (k, gap) in spacings.iter().enumerate() {
+        let blk = b.next(*gap);
+        node.accept_block(blk.clone()).expect("each block is valid");
+        let t = now();
+        let min = node.min_shares_next(t);
+        let id = node.make_job(demo::MINER_LOCK, 0, t).unwrap_or_else(|e| panic!("round {k}: no job at all: {e}"));
+        if min.kmin > 0 {
+            assert_eq!(node.job_is_share_only(id), Some(true), "round {k}: none of the round held: share-only sibling");
+        }
+        node.accept_peer_shares(blk.header.parent, &b.pending, None, None).expect("the round's shares");
+        let listed = job_on(&node, blk.id());
+        assert!(listed >= min.kmin, "round {k} (gap {gap} s): {listed} listed, minimum {}", min.kmin);
+    }
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}

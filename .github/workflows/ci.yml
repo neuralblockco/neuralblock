@@ -29,13 +29,7 @@ jobs:
         run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Node tests of the latest changes
         run: |
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service --test min_shares --test deferred_replay --test shares_relay
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib -- checkpoint snapshot
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib -- cpu_engine resident_sums a_short_cpu_call a_cpu_sum_stops
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --lib -- remote roundsfile
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib -- model_channel frame_type
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib tests_min_shares
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test lone_sync
       - name: Node binaries (linux x86_64)
         run: |
           cargo build --locked --release --manifest-path node/Cargo.toml --bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder

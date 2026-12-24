@@ -44,6 +44,11 @@ const SNAP_REFRESH_SECS: u64 = 120;
 /// An offer counts only if it answers this node's `getwsnap` to that peer within this many seconds; a round of
 /// requests lasts as long.
 const ASK_VALID_SECS: u64 = 120;
+
+/// `ASK_VALID_SECS`, or `NB_SYNC_ASK_SECS` (tests, minimum 1).
+fn ask_valid_secs() -> u64 {
+    std::env::var("NB_SYNC_ASK_SECS").ok().and_then(|v| v.parse::<u64>().ok()).map_or(ASK_VALID_SECS, |v| v.max(1))
+}
 /// Pieces must keep coming: with no piece for this long the next peer that offered the sync point is asked, and the
 /// sync point is dropped when none is left.
 const PIECE_STALL_SECS: u64 = 120;
@@ -129,6 +134,9 @@ pub struct SyncState {
     pub offer_logged: Option<Instant>,
     /// When a stuck round was last logged by default (`OFFER_LOG_SECS`).
     pub stuck_logged: Option<Instant>,
+    /// Since when a plausible sync point has been offered by fewer network groups than required, across ask rounds
+    /// (`sync_lone_after_secs`); cleared when a sync point is taken.
+    pub lone_since: Option<Instant>,
 }
 
 /// Where a ledger node records the height of its installed sync point (LE32).
@@ -295,7 +303,7 @@ impl Node {
             return None;
         }
         let now = Instant::now();
-        if s.last_ask.is_some_and(|t| t.elapsed().as_secs() < ASK_VALID_SECS) {
+        if s.last_ask.is_some_and(|t| t.elapsed().as_secs() < ask_valid_secs()) {
             if s.asked.contains_key(&peer) {
                 return None;
             }
@@ -438,7 +446,7 @@ impl Node {
         let mut s = sync.lock().expect("sync lock");
         // Only an answer to this node's own recent request to that peer: an unasked offer could otherwise switch a
         // synced node back to connecting blocks without their checks.
-        let asked = s.asked.get(&from).is_some_and(|t| t.elapsed().as_secs() < ASK_VALID_SECS);
+        let asked = s.asked.get(&from).is_some_and(|t| t.elapsed().as_secs() < ask_valid_secs());
         if !asked {
             trace(&format!("ignores an offer of height {height} from session {from} (not asked)"));
             return true;
@@ -495,10 +503,24 @@ impl Node {
         // Past the node's own spacing, only an offer that independent full nodes agree on (at least two groups).
         let needed =
             if plausible { self.network.sync_min_sources.max(1) } else { self.network.sync_min_sources.max(2) };
+        // A plausible offer heard from too few groups for `sync_lone_after_secs` is taken (a single full node in reach:
+        // often on the testnet, and at a network's start). The weights are still checked against the chain's commitment before they are installed.
+        let mut lone = false;
         if groups < needed && !anchored {
-            trace(&format!("offer of height {height} from session {from}: {groups} network group(s) so far"));
-            return true;
+            let wait = self.network.sync_lone_after_secs.filter(|_| plausible);
+            let since = *s.lone_since.get_or_insert_with(Instant::now);
+            match wait {
+                Some(w) if since.elapsed().as_secs() >= w => lone = true,
+                _ => {
+                    trace(&format!(
+                        "offer of height {height} from session {from}: {groups} network group(s) so far (alone for {}                          s)",
+                        since.elapsed().as_secs()
+                    ));
+                    return true;
+                }
+            }
         }
+        s.lone_since = None;
         let offer = s.offers.swap_remove(at);
         s.offers.clear();
         let sources: Vec<u64> = offer.sources.iter().map(|(sid, _)| *sid).collect();
@@ -506,7 +528,9 @@ impl Node {
         eprintln!(
             "nb-node: ledger sync: takes the sync point at height {height} from {} network group(s){}",
             groups,
-            if plausible {
+            if lone {
+                " (no other source offered it within the wait)"
+            } else if plausible {
                 ""
             } else {
                 " (blocks came faster than this node's own spacing: agreed by several sources)"
@@ -532,6 +556,16 @@ impl Node {
         // A restart replays the blocks up to here without their attempt checks.
         let _ = write_durable(&self.data_dir, SYNCTARGET_FILE, &height.to_le_bytes());
         true
+    }
+
+    /// A plausible sync point heard from too few network groups is waiting out `sync_lone_after_secs`: the node keeps
+    /// asking, so the offer is heard again once the wait is over.
+    pub fn sync_lone_waiting(&self) -> bool {
+        self.network.sync_lone_after_secs.is_some()
+            && self.sync_state().is_some_and(|s| {
+                let s = s.lock().expect("sync lock");
+                s.target.is_none() && s.lone_since.is_some()
+            })
     }
 
     /// The height of the installed sync point (0 without one).
@@ -577,10 +611,12 @@ impl Node {
             s.target = None;
             return None;
         }
-        if t.progress.elapsed().as_secs() > PIECE_STALL_SECS {
+        let stall =
+            std::env::var("NB_SYNC_PIECE_STALL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(PIECE_STALL_SECS);
+        if t.progress.elapsed().as_secs() >= stall.max(1) {
             let next = t.sources.iter().position(|x| *x == t.from).map(|i| i + 1).unwrap_or(0);
             let Some(&other) = t.sources.get(next) else {
-                trace(&format!("drops sync point {}: no piece for {PIECE_STALL_SECS} s from any source", t.height));
+                trace(&format!("drops sync point {}: no piece for {stall} s from any source", t.height));
                 s.target = None;
                 return None;
             };
