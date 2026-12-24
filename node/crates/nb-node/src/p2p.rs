@@ -1022,10 +1022,16 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                         ask_more = solicited;
                     }
                     Ok(_) => ask_more = solicited,
-                    // Invalid proof or share: ban the address.
+                    // Invalid proof or share: ban the address of a full peer, which checks every block before it
+                    // passes it on. A ledger peer cannot check attempts and passes on unchecked blocks below its sync
+                    // point (to full nodes, which check them): the block is refused and the peer kept, a few times
+                    // per hour (`BanList::strike`), then banned.
                     Err(NodeError::BadProof(_)) => {
-                        node.bans.ban(peer_addr.ip());
-                        break 'session;
+                        let full_peer = their_version.as_ref().is_some_and(|v| v.services & SERVICE_FULL != 0);
+                        if full_peer || node.bans.strike(peer_addr.ip()) {
+                            node.bans.ban(peer_addr.ip());
+                            break 'session;
+                        }
                     }
                     // The parent is unknown: the peer has blocks this node lacks, whether it
                     // relayed this one or sent it unasked. Ask for them, once per tip of this

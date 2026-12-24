@@ -283,9 +283,13 @@ fn a_fraud_proof_travels_over_the_wire() {
     assert!(l.tip_state().assumed, "below its sync point");
     assert!(matches!(l.accept_block(x.clone()), Ok(BlockOutcome::Connected { .. })), "the forged block is taken");
     assert_eq!(l.tip_id(), x.id());
-    // The ledger node passes on only blocks it checked: a second full node it reaches (which asks it for blocks past its
-    // own tip, block 6) is never offered the unchecked forged block, so it neither fetches it nor bans the ledger node.
-    assert!(!l.may_serve_block(&x.id()) && !l.may_serve_block(&blocks[0].id()), "unchecked blocks are not served");
+    // The ledger node passes on unchecked blocks only to full nodes, which check them: a second full node it reaches
+    // (which asks it for blocks past its own tip, block 6) fetches the forged block, refuses it, and keeps the ledger
+    // node, which could not check it. Ledger peers never get it.
+    assert!(
+        !l.may_serve_block(&x.id()) && !l.may_serve_block(&blocks[0].id()),
+        "unchecked blocks: not to ledger peers"
+    );
     let db = temp_dir("fp-wire-b");
     let full_b = open_with(&db, network(), true);
     for blk in &blocks {

@@ -82,6 +82,8 @@ impl TokenBucket {
 #[derive(Default)]
 pub struct BanList {
     until: Mutex<BTreeMap<IpAddr, Instant>>,
+    /// Bad blocks relayed by ledger peers, by address: (count, start of the window). See `strike`.
+    strikes: Mutex<BTreeMap<IpAddr, (u32, Instant)>>,
     /// Set by `--trust-loopback`: a loopback address is then never banned.
     trust_loopback: AtomicBool,
 }
@@ -115,7 +117,34 @@ impl BanList {
     pub fn is_banned_at(&self, ip: IpAddr, now: Instant) -> bool {
         self.until.lock().expect("ban lock").get(&ip).is_some_and(|end| *end > now)
     }
+
+    /// A bad block relayed by a ledger peer, which cannot check attempts: up to `LEDGER_STRIKES` per `STRIKE_WINDOW`
+    /// per address are forgiven (an honest ledger node passes on a forged block once, then its fraud proof stops it);
+    /// the next one bans the address. Returns whether it is banned now. Each bad block costs the receiver a replay,
+    /// so a peer that only claims to be a ledger node cannot use the rule to make it replay without end.
+    pub fn strike(&self, ip: IpAddr) -> bool {
+        self.strike_at(ip, Instant::now())
+    }
+
+    pub fn strike_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let over = {
+            let mut strikes = self.strikes.lock().expect("strike lock");
+            strikes.retain(|_, (_, start)| now.duration_since(*start) < STRIKE_WINDOW);
+            let e = strikes.entry(ip).or_insert((0, now));
+            e.0 += 1;
+            e.0 > LEDGER_STRIKES
+        };
+        if over {
+            self.ban_at(ip, now);
+        }
+        over
+    }
 }
+
+/// Bad blocks a ledger peer may relay per `STRIKE_WINDOW` before its address is banned.
+pub const LEDGER_STRIKES: u32 = 3;
+/// The window of `LEDGER_STRIKES`.
+pub const STRIKE_WINDOW: Duration = Duration::from_secs(3_600);
 
 #[cfg(test)]
 mod tests {
@@ -123,6 +152,24 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_ledger_peer_relaying_bad_blocks_is_forgiven_a_few_times_per_hour_then_banned() {
+        let bans = BanList::default();
+        let (ip, other): (IpAddr, IpAddr) = ("192.0.2.7".parse().unwrap(), "192.0.2.8".parse().unwrap());
+        let t0 = Instant::now();
+        for i in 0..LEDGER_STRIKES {
+            assert!(!bans.strike_at(ip, t0 + Duration::from_secs(i as u64)), "strike {i} is forgiven");
+            assert!(!bans.is_banned_at(ip, t0 + Duration::from_secs(i as u64)));
+        }
+        assert!(bans.strike_at(ip, t0 + Duration::from_secs(10)), "one more bans");
+        assert!(bans.is_banned_at(ip, t0 + Duration::from_secs(10)));
+        // Other addresses are counted apart, and a new window forgives again.
+        assert!(!bans.strike_at(other, t0 + Duration::from_secs(10)));
+        let later = t0 + STRIKE_WINDOW + BAN_TIME + Duration::from_secs(20);
+        assert!(!bans.is_banned_at(ip, later));
+        assert!(!bans.strike_at(ip, later), "a new window");
     }
 
     #[test]
