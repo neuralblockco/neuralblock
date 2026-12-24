@@ -44,7 +44,7 @@ static SNAPSHOT_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// The order number of a snapshot taken now (under the node lock).
 pub(crate) fn snapshot_order() -> u64 {
-    SNAPSHOT_ORDER.fetch_add(1, Ordering::SeqCst)
+    SNAPSHOT_ORDER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The height the state file `name` of `dir` names, when there is one.
