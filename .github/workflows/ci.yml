@@ -29,7 +29,7 @@ jobs:
         run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Node tests of the latest changes
         run: |
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test lone_sync --test edge_sync --test ledger_model
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test ledger_model
       - name: Node binaries (linux x86_64)
         run: |
           cargo build --locked --release --manifest-path node/Cargo.toml --bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder

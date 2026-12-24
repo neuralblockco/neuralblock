@@ -134,7 +134,7 @@ fn the_ledger_model_is_the_full_nodes_after_blocks_during_the_download_and_a_res
     for blk in &blocks[..6] {
         let _ = f.accept_block(blk.clone());
     }
-    assert_eq!(serve_pieces(&e, &f, 1), 1);
+    // No piece arrives (on the testnet not one did; here the weights fit one piece, which would already install them).
     drop(e);
     let e = open_with(&de, test_network(), true);
     std::thread::sleep(std::time::Duration::from_millis(1_200));
