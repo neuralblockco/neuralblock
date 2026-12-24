@@ -29,7 +29,7 @@ jobs:
         run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Node tests of the latest changes
         run: |
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service --test min_shares --test deferred_replay --test shares_relay --test ledger_model --test state_files --test serve_unchecked
+          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test catchup --test checkpoints --test deep_reorg --test cpu_fallback --test edge_sync --test work_service --test min_shares --test deferred_replay --test shares_relay --test ledger_model --test ledger_resync --test state_files --test serve_unchecked
           cargo test --locked --manifest-path node/Cargo.toml -p nb-work --lib bind
           cargo test --locked --manifest-path node/Cargo.toml -p nb-chain --lib -- checkpoint snapshot
           cargo test --locked --manifest-path node/Cargo.toml -p nb-pow --lib -- cpu_engine resident_sums a_short_cpu_call a_cpu_sum_stops

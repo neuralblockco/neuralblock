@@ -84,20 +84,15 @@ fn the_ledger_model_is_the_full_nodes_after_blocks_during_the_download_and_a_res
     }
     assert!(b.tip_state().assumed, "below the sync point the tip is assumed (the model is not the tip's)");
     assert_eq!(serve_pieces(&a, &b, 1), 1, "the first piece arrives");
-    // A new block on the network meanwhile.
+    // The model at the sync point, then a new block on the network meanwhile, which the ledger cannot check yet.
+    let at_sync_point = model(&a);
     assert!(matches!(a.accept_block(blocks[6].clone()), Ok(BlockOutcome::Connected { .. })));
     let _ = b.accept_block(blocks[6].clone());
     // The rest of the pieces (the full node still serves the offer it made).
     serve_pieces(&a, &b, usize::MAX);
-    let _ = b.accept_block(blocks[6].clone());
-    assert!(!b.tip_state().assumed, "the weights are installed");
-    assert_eq!(b.height(), a.height(), "the ledger reached the full node's tip");
-    assert_eq!(model(&b), model(&a), "the ledger's model is the full node's");
-    for blk in &blocks[7..] {
-        a.accept_block(blk.clone()).expect("full node");
-        b.accept_block(blk.clone()).expect("ledger node");
-        assert_eq!(model(&b), model(&a), "the model follows every block after the sync point");
-    }
+    assert!(!b.tip_state().assumed, "the weights are installed despite the block that came during the download");
+    assert_eq!(model(&b), at_sync_point, "the ledger's model is the full node's at the sync point");
+    // (Following later blocks needs their coded updates from a full peer: tests/ledger_resync.rs, over P2P.)
     drop((a, b));
 
     // 2. The full node that offered the sync point restarts mid-download (its offer is gone): the ledger drops the
