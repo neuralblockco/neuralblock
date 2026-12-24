@@ -297,8 +297,9 @@ fn a_block_over_the_share_cap_bans_its_sender() {
     let mut s = wire::connect(&node, listen.addr, 1, 3);
     assert!(wire::still_open(&mut s, &node, &mut Vec::new()));
     assert!(wire::send(&mut s, &node, "block", &bad.encode()));
-    assert!(!wire::still_open(&mut s, &node, &mut Vec::new()), "the session stayed open");
+    // The block is checked on the session's worker (the session keeps reading meanwhile): the ban comes with the check.
     assert!(wait_for(|| node.is_banned(loopback()), 10));
+    assert!(!wire::still_open(&mut s, &node, &mut Vec::new()), "the session stayed open");
     let mut again = TcpStream::connect(listen.addr).unwrap();
     again.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(wire::read_frame(&mut again).is_none(), "a banned address got a session");
