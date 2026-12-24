@@ -771,8 +771,6 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
     // that needs a newer one later is served again (a test run cut both ledger nodes off for good).
     let mut snap_served = (0usize, [0u8; 36]);
     let mut batch_last: Option<[u8; 32]> = None;
-    // The tip of this node when it last answered a block without a known parent.
-    let mut orphan_tip: Option<[u8; 32]> = None;
     // The peer's headers as this session has linked them (Bitcoin's best known block of a peer): the last header's id
     // and height, so the next `headers` batch continues it; and when headers were last asked for.
     let mut header_tip: Option<([u8; 32], u32)> = None;
@@ -788,6 +786,8 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
     // A ledger node checks blocks on a worker: the check fetches bound-sum chunks and coded updates from the peers,
     // this one included, whose replies this thread must keep reading meanwhile.
     let ledger_blocks = node.is_ledger().then(|| ledger_block_worker(node.clone(), writer.clone(), peer_id, peer_addr));
+    // A full node checks blocks and share records on a worker per session, for the same reason.
+    let checks = (!node.is_ledger()).then(|| check_worker(node.clone(), writer.clone(), peer_id, peer_addr));
     // And evidence on one worker per session with a bounded queue (its check may fetch chunks through this session).
     let ledger_evidence =
         node.is_ledger().then(|| ledger_evidence_worker(node.clone(), writer.clone(), peer_id, peer_addr));
@@ -1011,42 +1011,19 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                     }
                     continue;
                 }
-                let mut ask_more = false;
-                // The budget follows the model's shape (S6 to S24 at the stack event).
-                budget.set_capacity(node.peer_budget());
-                match node.accept_block_from(block, Some(&mut budget)) {
-                    Ok(BlockOutcome::Connected { .. }) | Ok(BlockOutcome::Reorged { .. }) => {
-                        let height = node.height();
-                        node.peers.update(peer_id, |info| info.height = info.height.max(height));
-                        node.announce(InvKind::Block, &[node.tip_id()], Some(peer_id));
-                        ask_more = solicited;
+                // A full node checks the block on this session's worker: the check can take long (a replay on the
+                // CPU took up to an hour on the testnet without a GPU), and this thread keeps reading meanwhile, so
+                // sync-point pieces, headers and pings are still answered (the testnet ledger got none all night).
+                // (The peer's height is raised once the block connects, never from an unchecked claim: it feeds the
+                // peers-ahead hold.)
+                let full_peer = their_version.as_ref().is_some_and(|v| v.services & SERVICE_FULL != 0);
+                if let Some(tx) = &checks {
+                    // A full queue drops the block (memory stays bounded); it is asked for again from the locator.
+                    let job = Check::Block { block, solicited, in_batch: batch_last.is_some(), full_peer };
+                    match tx.try_send(job) {
+                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'session,
                     }
-                    Ok(_) => ask_more = solicited,
-                    // Invalid proof or share: ban the address of a full peer, which checks every block before it
-                    // passes it on. A ledger peer cannot check attempts and passes on unchecked blocks below its sync
-                    // point (to full nodes, which check them): the block is refused and the peer kept, a few times
-                    // per hour (`BanList::strike`), then banned.
-                    Err(NodeError::BadProof(_)) => {
-                        let full_peer = their_version.as_ref().is_some_and(|v| v.services & SERVICE_FULL != 0);
-                        if full_peer || node.bans.strike(peer_addr.ip()) {
-                            node.bans.ban(peer_addr.ip());
-                            break 'session;
-                        }
-                    }
-                    // The parent is unknown: the peer has blocks this node lacks, whether it
-                    // relayed this one or sent it unasked. Ask for them, once per tip of this
-                    // node, and not in the middle of a requested batch.
-                    Err(NodeError::Orphan) => {
-                        let tip = node.tip_id();
-                        if batch_last.is_none() && orphan_tip != Some(tip) {
-                            orphan_tip = Some(tip);
-                            ask_more = true;
-                        }
-                    }
-                    Err(_) => {}
-                }
-                if ask_more {
-                    send_getblocks(&node, &writer);
                 }
             }
             CMD_TX => {
@@ -1055,12 +1032,17 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
             }
             CMD_SHARES => {
                 let Ok((parent, records)) = parse_shares(&message.payload) else { break };
-                budget.set_capacity(node.peer_budget());
-                // A record with a ticket above the share target is as bad as a
-                // block with an invalid share: ban the address.
-                if let Err(NodeError::BadProof(_)) =
+                // Replayed on the worker too, in arrival order with the blocks and under the same budget. A full
+                // queue drops the records (the peer relays them again, and a block brings the ones it lists).
+                if let Some(tx) = &checks {
+                    match tx.try_send(Check::Shares { parent, records }) {
+                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'session,
+                    }
+                } else if let Err(NodeError::BadProof(_)) =
                     node.accept_peer_shares(parent, &records, Some(&mut budget), Some(peer_id))
                 {
+                    // A record with a ticket above the share target is as bad as a block with an invalid share.
                     node.bans.ban(peer_addr.ip());
                     break 'session;
                 }
@@ -1216,6 +1198,101 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
         }
     }
     node.peers.remove(peer_id);
+}
+
+/// Blocks and share-record messages a full node's session keeps waiting for its check worker; more are dropped.
+const CHECK_QUEUE: usize = 64;
+
+/// A full node's check of what one session received, on the session's worker.
+enum Check {
+    /// `in_batch`: the session was in the middle of a requested batch when it arrived.
+    Block {
+        block: Block,
+        solicited: bool,
+        in_batch: bool,
+        full_peer: bool,
+    },
+    Shares {
+        parent: [u8; 32],
+        records: Vec<ShareRecord>,
+    },
+}
+
+/// A full node's block and share checks for one session, in arrival order on one thread, under the session's budget
+/// (`PEER_ATTEMPT_BUDGET` per window): the outcome is handled as it was on the session thread (relay, ban, `getblocks`
+/// after a batch or an orphan). A ban ends the session through its writer.
+fn check_worker(
+    node: Node,
+    writer: Arc<Outbox>,
+    peer_id: u64,
+    peer_addr: SocketAddr,
+) -> std::sync::mpsc::SyncSender<Check> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Check>(CHECK_QUEUE);
+    thread::spawn(move || {
+        let mut budget = TokenBucket::per_window(node.peer_budget(), crate::budget::BUDGET_WINDOW, Instant::now());
+        // The tip of this node when it last answered a block without a known parent.
+        let mut orphan_tip: Option<[u8; 32]> = None;
+        // `NB_CHECK_DELAY_MS`: a pause before each check, for tests and drills that need a check as slow as a replay
+        // on the CPU (unset: none).
+        let delay = std::env::var("NB_CHECK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        while let Ok(job) = rx.recv() {
+            if let Some(ms) = delay {
+                thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            // The budget follows the model's shape (S6 to S24 at the stack event).
+            budget.set_capacity(node.peer_budget());
+            match job {
+                Check::Block { block, solicited, in_batch, full_peer } => {
+                    let mut ask_more = false;
+                    match node.accept_block_from(block, Some(&mut budget)) {
+                        Ok(BlockOutcome::Connected { .. }) | Ok(BlockOutcome::Reorged { .. }) => {
+                            let height = node.height();
+                            node.peers.update(peer_id, |info| info.height = info.height.max(height));
+                            node.announce(InvKind::Block, &[node.tip_id()], Some(peer_id));
+                            ask_more = solicited;
+                        }
+                        Ok(_) => ask_more = solicited,
+                        // Invalid proof or share: ban the address of a full peer, which checks every block before it
+                        // passes it on. A ledger peer cannot check attempts and passes on unchecked blocks below its
+                        // sync point (to full nodes, which check them): the block is refused and the peer kept, a few
+                        // times per hour (`BanList::strike`), then banned.
+                        Err(NodeError::BadProof(_)) => {
+                            if full_peer || node.bans.strike(peer_addr.ip()) {
+                                node.bans.ban(peer_addr.ip());
+                                writer.finish();
+                                return;
+                            }
+                        }
+                        // The parent is unknown: the peer has blocks this node lacks, whether it relayed this one or
+                        // sent it unasked. Ask for them, once per tip of this node, and not in the middle of a
+                        // requested batch.
+                        Err(NodeError::Orphan) => {
+                            let tip = node.tip_id();
+                            if !in_batch && orphan_tip != Some(tip) {
+                                orphan_tip = Some(tip);
+                                ask_more = true;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    if ask_more {
+                        send_getblocks(&node, &writer);
+                    }
+                }
+                Check::Shares { parent, records } => {
+                    // A record with a ticket above the share target is as bad as a block with an invalid share.
+                    if let Err(NodeError::BadProof(_)) =
+                        node.accept_peer_shares(parent, &records, Some(&mut budget), Some(peer_id))
+                    {
+                        node.bans.ban(peer_addr.ip());
+                        writer.finish();
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    tx
 }
 
 /// A ledger node's block checks for one session, in arrival order: the outcome is handled as on the session thread
