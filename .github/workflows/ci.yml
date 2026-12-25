@@ -198,7 +198,6 @@ jobs:
     # The GPU builds for Linux x86_64: the full node (nb-node with --gpu replay) and nb-miner-gpu, compiled with nvcc for
     # every supported class (sm_61 to sm_120). No GPU on the runner: compiling needs none, and every binary self-tests
     # its devices against the reference at start. Windows GPU users run these in WSL2.
-    needs: [fast, checks]
     # Ubuntu 22.04: supported by CUDA 12.9 (newer glibc headers clash with its math headers), and its older glibc
     # makes binaries that run on more Linux systems
     runs-on: ubuntu-22.04
@@ -234,7 +233,6 @@ jobs:
   release-binaries:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Node, wallet and CPU miner for every desktop platform, as downloadable artifacts of each run.
-    needs: [fast, checks]
     strategy:
       fail-fast: false
       matrix:
