@@ -65,6 +65,9 @@ int nbg_device_cc(int device);
 nbg_model *nbg_model_create(const nh_profile *p, int device);
 void nbg_model_destroy(nbg_model *m);
 int nbg_model_upload_state(nbg_model *m, const nh_state *s);
+/* The lane file stays on the host: the model keeps `ds->tok` and `ds->mask` (not a copy), and each launch copies only
+ * its attempts' records to the device, so a lane file of any size fits any card. The caller keeps that host memory
+ * valid (memory-mapped is fine) until the model is destroyed or another dataset is uploaded. */
 int nbg_model_upload_dataset(nbg_model *m, const nh_dataset *ds);
 /* A workspace on a shared model for up to `batch` attempts per launch (not thread-safe: one per thread). */
 nbg_ctx *nbg_create_shared_batch(nbg_model *m, int batch);

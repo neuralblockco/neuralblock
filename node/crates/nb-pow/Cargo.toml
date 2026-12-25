@@ -17,6 +17,7 @@ cuda-emu = []
 
 [dependencies]
 blake3 = "1"
+memmap2 = "0.9"
 
 [build-dependencies]
 cc = "1"

@@ -93,8 +93,10 @@ def main() -> None:
     print("nb-profile 2")
     print(f"name {name}")
     print(f"dims L {L} d {d} V {V} T {T} lanes {a.lanes}")
-    print("consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup "
-          f"{4 if a.profile == 'R' else 150}")
+    # WARMUP_BLOCKS: 30 on mainnet (S profiles: lower early loss than 150 at day-1 scale, stable), 150 on testnet
+    # (P profiles: the running testnet keeps its schedule), 4 for profile R
+    warmup = 4 if a.profile == 'R' else 30 if a.profile.startswith('S') else 150
+    print(f"consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup {warmup}")
     print(f"consts11 kb 64 tb 128 vb 128 res_e_min -16 res_head 2 rmax {2 ** 30 - 1} rterm {2 ** 31} "
           f"gf 16 dg 16 glim {2 ** 47}")
     ts = tensors(L, d, V, a.lanes, sigma_L)

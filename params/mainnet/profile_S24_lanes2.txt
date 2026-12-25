@@ -1,7 +1,7 @@
 nb-profile 2
 name S6_stack24_lanes2
 dims L 24 d 1024 V 64128 T 1024 lanes 2
-consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup 150
+consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup 30
 consts11 kb 64 tb 128 vb 128 res_e_min -16 res_head 2 rmax 1073741823 rterm 2147483648 gf 16 dg 16 glim 140737488355328
 bind_chunks 81410
 tensor emb mat 64128 1024 e -8 init_mul 574329 step 3

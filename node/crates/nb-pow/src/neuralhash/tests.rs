@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::vectors::{PROFILE_R, Variant, generate, pinned};
-use super::{Dataset, GradSum, Profile, RES_E_MIN, State, res_e_next};
+use super::{Dataset, GradSum, Profile, RES_E_MIN, State, Store, file_id, res_e_next};
 
 fn same_lines(v: Variant) {
     let (got, want) = (generate(v), pinned(v));
@@ -90,13 +90,13 @@ fn lane_file_roundtrip() {
     let mb = (p.context() + 1).div_ceil(8);
     for r in 0..3 {
         for i in 0..=p.context() {
-            bytes.extend_from_slice(&ds.tok[r * (p.context() + 1) + i].to_le_bytes());
+            bytes.extend_from_slice(&ds.tok.as_slice()[r * (p.context() + 1) + i].to_le_bytes());
         }
-        bytes.extend_from_slice(&ds.mask[r * mb..(r + 1) * mb]);
+        bytes.extend_from_slice(&ds.mask.as_slice()[r * mb..(r + 1) * mb]);
     }
     assert_eq!(bytes.len(), 3 * p.record_bytes());
     let back = Dataset::from_file(&bytes, p.context(), p.vocab()).unwrap();
-    assert_eq!((back.tok, back.mask), (ds.tok, ds.mask));
+    assert_eq!((back.tok.as_slice(), back.mask.as_slice()), (ds.tok.as_slice(), ds.mask.as_slice()));
     assert!(Dataset::from_file(&bytes[1..], p.context(), p.vocab()).is_err());
 }
 
@@ -304,4 +304,99 @@ fn fetched_bound_sum_equals_held() {
         if n == 3 { None } else { b.chunk_bytes(c) }
     };
     assert!(w.attempt_fetch(&ds, &[4; 32], 0, 2, b.leaves(), &mut failing).bind_failed());
+}
+
+/// A lane file of `n` records of context `t` with pseudo-random tokens below `v` and mask bytes.
+fn lane_bytes(n: usize, t: usize, v: u16, seed: u8) -> Vec<u8> {
+    let mb = (t + 1).div_ceil(8);
+    let ks = blake3::Hasher::new().update(&[seed]).finalize_xof().fill_vec(n * (2 * (t + 1) + mb));
+    let mut out = Vec::with_capacity(ks.len());
+    for r in 0..n {
+        let rec = &ks[r * (2 * (t + 1) + mb)..(r + 1) * (2 * (t + 1) + mb)];
+        for i in 0..=t {
+            out.extend_from_slice(&(u16::from_le_bytes([rec[2 * i], rec[2 * i + 1]]) % v).to_le_bytes());
+        }
+        out.extend_from_slice(&rec[2 * (t + 1)..]);
+    }
+    out
+}
+
+trait FillVec {
+    fn fill_vec(self, n: usize) -> Vec<u8>;
+}
+impl FillVec for blake3::OutputReader {
+    fn fill_vec(mut self, n: usize) -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        self.fill(&mut v);
+        v
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("nb-pow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn memory_mapped_lane_matches_the_in_memory_loader() {
+    let (t, n, v) = (63usize, 257usize, 1000u16);
+    let bytes = lane_bytes(n, t, v, 7);
+    let dir = scratch("mmap");
+    let path = dir.join("lane.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let owned = Dataset::from_file(&bytes, t, v as usize).unwrap();
+    for pass in 0..2 {
+        // pass 0 writes the split cache, pass 1 maps the existing one
+        let mapped = Dataset::open_lane(&path, t, v as usize, None).unwrap();
+        assert!(matches!(mapped.tok, Store::Mapped(..)), "pass {pass}: the dataset is memory-mapped");
+        assert_eq!(mapped.records(), n);
+        assert_eq!(mapped.max_token(), owned.max_token());
+        assert_eq!(mapped.to_file(), bytes, "pass {pass}: records and masks are byte-identical");
+        assert_eq!(mapped.id(), *blake3::hash(&bytes).as_bytes(), "the id is the lane file's BLAKE3");
+        assert_eq!(mapped.tok.as_slice(), owned.tok.as_slice());
+        assert_eq!(mapped.mask.as_slice(), owned.mask.as_slice());
+    }
+    assert_eq!(file_id(&path).unwrap(), *blake3::hash(&bytes).as_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_damaged_split_cache_is_rebuilt_never_used() {
+    let (t, n, v) = (31usize, 100usize, 500u16);
+    let bytes = lane_bytes(n, t, v, 9);
+    let dir = scratch("damaged");
+    let path = dir.join("lane.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let id = *blake3::hash(&bytes).as_bytes();
+    Dataset::open_lane(&path, t, v as usize, Some(id)).unwrap();
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    for ext in ["tok", "mask"] {
+        let p = dir.join(".nbcache").join(format!("{hex}.{ext}"));
+        let mut c = std::fs::read(&p).unwrap();
+        c[17] ^= 0x40; // one flipped bit, same size
+        std::fs::write(&p, &c).unwrap();
+        let ds = Dataset::open_lane(&path, t, v as usize, Some(id)).unwrap();
+        assert_eq!(ds.to_file(), bytes, "a {ext} cache with a flipped bit is detected and rebuilt from the lane file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_mapped_lane_refuses_bad_files() {
+    let (t, n) = (31usize, 10usize);
+    let dir = scratch("refuse");
+    let path = dir.join("lane.bin");
+    std::fs::write(&path, lane_bytes(n, t, 1000, 3)).unwrap();
+    let err = Dataset::open_lane(&path, t, 10, None).err().unwrap();
+    assert!(err.contains("beyond the vocabulary"), "a token at or beyond V is refused: {err}");
+    let mut short = std::fs::read(&path).unwrap();
+    short.pop();
+    std::fs::write(&path, &short).unwrap();
+    assert!(
+        Dataset::open_lane(&path, t, 1000, None).is_err(),
+        "a size that is not a whole number of records is refused"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

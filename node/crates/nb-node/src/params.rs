@@ -28,8 +28,8 @@ fn regtest_spacing() -> Option<i64> {
     std::env::var("NB_REGTEST_SPACING").ok()?.parse::<i64>().ok().filter(|s| (1..=600).contains(s))
 }
 
-/// Mainnet `GENESIS_TIME`. Set at launch and announced in advance; this value is a placeholder.
-pub const MAINNET_GENESIS_TIME: u64 = 2_000_000_000;
+/// Mainnet `GENESIS_TIME`: 2026-12-25 21:00 UTC, announced in advance. Block 1 is not valid before it.
+pub const MAINNET_GENESIS_TIME: u64 = 1_798_232_400;
 /// Testnet `GENESIS_TIME`: 2026-12-18 00:00 UTC, the public testnet's. ASERT counts from it: each
 /// day between it and block 1 makes the starting target twice as easy, so it moves to the launch time if launch slips.
 pub const TESTNET_GENESIS_TIME: u64 = 1_797_552_000;
@@ -86,6 +86,26 @@ pub const TESTNET_WARMUP: Option<([u8; 32], u32)> = Some((
     288,
 ));
 
+/// BLAKE3 of mainnet's root-A lane file (`mainnet-root-a.lane`: 3,231,422 records, 7,041,268,538 bytes, 3.0B tokens:
+/// the polished recipe of the consensus rules item 6, 58% model-written by tokens; published at
+/// Hugging Face `neuralblockco/mainnet-lanes` commit ee2f5838b526579e7b5185c5f630fb9d05805aaf).
+pub const MAINNET_ROOT_A: [u8; 32] = [
+    0x17, 0x75, 0xdc, 0x47, 0xa0, 0xaf, 0xbe, 0xf3, 0xc3, 0x74, 0xa6, 0x3f, 0xe8, 0x3f, 0x30, 0xe0, 0x72, 0xb1, 0x74,
+    0x65, 0xe6, 0xa9, 0x3c, 0x04, 0xff, 0xb1, 0x6a, 0xf7, 0xae, 0xe2, 0x16, 0xff,
+];
+
+/// Mainnet's easy-data warm-up: the BLAKE3 of its lane file and the last block height it trains (heights 1..=it), then
+/// root-A. `mainnet-warmup.lane`: 394,726 records, 860,107,954 bytes, about 400M tokens (children's stories and simple
+/// explainers, cleaned Simple English Wikipedia, easy Gutenberg, 12% simple chat); 57 blocks, about 0.4 day at about
+/// 7M tokens a block (`neuralblockco/mainnet-lanes` commit 4fa46a2d8755df44eb5127ca4624c5fd8f41e32f).
+pub const MAINNET_WARMUP: Option<([u8; 32], u32)> = Some((
+    [
+        0x26, 0xb8, 0xaf, 0xc0, 0xf5, 0x5a, 0x50, 0xe0, 0xe2, 0x2d, 0xa8, 0x6b, 0x7a, 0xbf, 0x96, 0x29, 0x28, 0x22,
+        0xd2, 0x4b, 0x79, 0x42, 0x52, 0x0f, 0x98, 0xa9, 0x23, 0xb2, 0xc1, 0x22, 0x6a, 0x06,
+    ],
+    57,
+));
+
 /// Test runs on testnet and regtest only (never mainnet, which refuses to start with it set):
 /// `NB_WARMUP_OVERRIDE=<lane file>:<last height>` replaces the warm-up file and its length, so a short run sees the
 /// switch. Every node and miner of the run must use the same value.
@@ -114,8 +134,9 @@ fn parse_warmup_override(
 ) -> Result<(Arc<nb_pow::neuralhash::Dataset>, u32), String> {
     let (file, until) = v.rsplit_once(':').ok_or(format!("{WARMUP_OVERRIDE} is <lane file>:<last height>"))?;
     let until: u32 = until.parse().map_err(|_| format!("{WARMUP_OVERRIDE}: the last height is a number"))?;
-    let bytes = std::fs::read(file).map_err(|e| format!("{WARMUP_OVERRIDE} {file}: {e}"))?;
-    Ok((Arc::new(nb_pow::neuralhash::Dataset::from_file(&bytes, context, vocab)?), until))
+    let ds = nb_pow::neuralhash::Dataset::open_lane(Path::new(file), context, vocab, None)
+        .map_err(|e| format!("{WARMUP_OVERRIDE} {file}: {e}"))?;
+    Ok((Arc::new(ds), until))
 }
 
 /// Testnet's growth thresholds in attempts (stack, first split, later splits): 1/100 of mainnet's, so the growth
@@ -154,9 +175,10 @@ pub fn load_pinned(
         if !meta.is_file() || meta.len() == 0 || meta.len() % rec as u64 != 0 {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if blake3::hash(&bytes).as_bytes() == pin {
-            return nb_pow::neuralhash::Dataset::from_file(&bytes, context, vocab);
+        // hashed through a map and opened memory-mapped: a multi-gigabyte lane file is never read into memory
+        let id = nb_pow::neuralhash::file_id(&path)?;
+        if &id == pin {
+            return nb_pow::neuralhash::Dataset::open_lane(&path, context, vocab, Some(id));
         }
     }
     Err(format!(
@@ -332,7 +354,12 @@ impl Network {
     /// case the DNS seeds cannot be reached.
     pub fn default_seeds(self) -> &'static [&'static str] {
         match self {
-            Network::Mainnet => &[],
+            Network::Mainnet => &[
+                "seed1.neuralblockco.fun:7350",
+                "seed2.neuralblockco.fun:7350",
+                "node.neuralblockco.fun:7350",
+                "node2.neuralblockco.fun:7350",
+            ],
             Network::Testnet => &[
                 "seed1.neuralblockco.fun:17350",
                 "seed2.neuralblockco.fun:17350",
@@ -454,7 +481,15 @@ impl Network {
                         "{WARMUP_OVERRIDE} is for testnet and regtest test runs only; unset it for mainnet"
                     ));
                 }
-                Err("the mainnet data tree is not pinned yet; it is fixed at launch".into())
+                let dir = lanes.ok_or("mainnet needs its lane files (--lanes DIR)")?;
+                let root_a = Arc::new(load_pinned(dir, &MAINNET_ROOT_A, PROFILE_CONTEXT, PROFILE_VOCAB)?);
+                // At genesis the one root-A file serves root-B and every lane of the data tree, until the scheduled
+                // data-refresh upgrade brings root-B and the lane files (the consensus rules).
+                let mut tree = DataTree::uniform(root_a, 7);
+                if let Some((hash, until)) = MAINNET_WARMUP {
+                    tree.warmup = Some((Arc::new(load_pinned(dir, &hash, PROFILE_CONTEXT, PROFILE_VOCAB)?), until));
+                }
+                Ok(Network::mainnet_params_with(tree))
             }
         }
     }
