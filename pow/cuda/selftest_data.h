@@ -1644,7 +1644,7 @@ static const char NBG_PROFILE_S6[] =
     "nb-profile 2\n"
     "name S6\n"
     "dims L 6 d 1024 V 64128 T 1024 lanes 1\n"
-    "consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup 150\n"
+    "consts drop_threshold 2048 keep_scale 16913 keep_shift 14 gclip 32767 warmup 30\n"
     "consts11 kb 64 tb 128 vb 128 res_e_min -16 res_head 2 rmax 1073741823 rterm 2147483648 gf 16 dg 16 glim 140737488355328\n"
     "bind_chunks 44402\n"
     "tensor emb mat 64128 1024 e -8 init_mul 574329 step 7\n"

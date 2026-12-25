@@ -116,8 +116,9 @@ struct nbg_model {
     int *gexp;  /* host */
     int res_e;
     int32_t *rope_c, *rope_s;
-    uint16_t *tok;
-    uint8_t *mask;
+    /* the lane file stays in host memory (memory-mapped by the caller); only each batch's records go to the device */
+    const uint16_t *htok;
+    const uint8_t *hmask;
     int N, mb;
     int state_ok, ds_ok, version;
     /* bumped by state and bound-sum uploads only: a running sum holds the attempts of one state and one bound sum, and
@@ -176,6 +177,10 @@ struct nbg_ctx {
     std::vector<void *> allocs;
     LBuf *lb;
     int *bj;
+    uint16_t *stok; /* the batch's records (tokens), staged from the host lane file (fixed: graphs replay it) */
+    uint8_t *smask;
+    uint16_t *hstok; /* host staging, page-locked and allocated once per workspace: one packed copy per batch */
+    uint8_t *hsmask;
     u32 *bkeys;
     int *tokz;
     unsigned char *inb;
@@ -428,8 +433,6 @@ extern "C" void nbg_model_destroy(nbg_model *m) {
         dfree(w->ewb);
         dfree(w->wbar);
     }
-    dfree(m->tok);
-    dfree(m->mask);
     dfree(m->rope_c);
     dfree(m->rope_s);
     dfree(m->d_sum);
@@ -532,23 +535,16 @@ extern "C" int nbg_model_upload_dataset(nbg_model *m, const nh_dataset *ds) {
      * >= V is refused here, before any kernel can read out of bounds */
     for (size_t i = 0, n = (size_t)ds->N * (m->p->T + 1); i < n; i++)
         if (ds->tok[i] >= m->p->V) return -1;
-    g_nb_err = 0;
-    m->ds_ok = 0; /* until the new lane file is resident: a failed upload leaves no usable dataset */
-    dfree(m->tok);
-    dfree(m->mask);
-    m->tok = NULL;
-    m->mask = NULL;
+    /* No device copy: the host view is kept (the caller keeps it valid until the model is destroyed or another lane
+     * file is set) and every batch copies only its attempts' records to the device (nbg_run). A lane file of any size
+     * then fits a card of any memory size. */
+    m->htok = ds->tok;
+    m->hmask = ds->mask;
     m->N = ds->N;
     m->mb = (m->p->T + 1 + 7) / 8;
-    DALLOC(m->tok, uint16_t, (size_t)ds->N * (m->p->T + 1));
-    DALLOC(m->mask, uint8_t, (size_t)ds->N * m->mb);
-    if (g_nb_err) return -1;
-    h2d(m->tok, ds->tok, sizeof(uint16_t) * (size_t)ds->N * (m->p->T + 1));
-    h2d(m->mask, ds->mask, (size_t)ds->N * m->mb);
-    dsync();
-    m->ds_ok = !g_nb_err;
+    m->ds_ok = 1;
     m->version++;
-    return g_nb_err ? -1 : 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ workspaces */
@@ -703,6 +699,19 @@ static nbg_ctx *ctx_new(nbg_model *m, int own, int batch) {
         b->ef8 = wal<int>(c, (size_t)B * T * (2 * F / 64));
     }
     c->bj = wal<int>(c, B);
+    c->stok = wal<uint16_t>(c, (size_t)B * (T + 1));      /* this batch's records: tokens */
+    c->smask = wal<uint8_t>(c, (size_t)B * ((T + 1 + 7) / 8)); /* and mask bits */
+    if (!g_nb_dry) { /* the host side of the staging, reused by every batch of this workspace */
+        size_t ht = sizeof(uint16_t) * (size_t)B * (T + 1), hm = (size_t)B * ((T + 1 + 7) / 8);
+#ifdef __CUDACC__
+        if (cudaHostAlloc((void **)&c->hstok, ht, cudaHostAllocDefault) != cudaSuccess) c->hstok = NULL;
+        if (cudaHostAlloc((void **)&c->hsmask, hm, cudaHostAllocDefault) != cudaSuccess) c->hsmask = NULL;
+#else
+        c->hstok = (uint16_t *)malloc(ht);
+        c->hsmask = (uint8_t *)malloc(hm);
+#endif
+        if (!c->hstok || !c->hsmask) NB_FAIL("host staging");
+    }
     c->bkeys = wal<u32>(c, (size_t)B * c->nsites * 8);
     c->tokz = wal<int>(c, (size_t)B * (T + 1));
     c->inb = wal<unsigned char>(c, (size_t)B * T);
@@ -838,6 +847,13 @@ extern "C" void nbg_destroy(nbg_ctx *c) {
     if (c->stream && !g_nb_dry) cudaStreamDestroy(c->stream);
 #endif
     for (void *a : c->allocs) dfree(a);
+#ifdef __CUDACC__
+    if (c->hstok) cudaFreeHost(c->hstok);
+    if (c->hsmask) cudaFreeHost(c->hsmask);
+#else
+    free(c->hstok);
+    free(c->hsmask);
+#endif
     dfree(c->Pst);
     if (c->G)
         for (int ti = 0; ti < c->p->ntensors; ti++) dfree(c->G[ti]);
@@ -2295,17 +2311,18 @@ static void sequence(nbg_ctx *c, const RunArgs &ra) {
     double t0 = tmark(c);
     /* tokens and mask bits of each attempt's record */
     {
-        const int *bj = c->bj, mb = m->mb;
-        const uint16_t *tok = m->tok;
-        const uint8_t *mask = m->mask;
+        /* attempt z's record was staged in slot z (nbg_run copies the batch's records from the host lane file) */
+        const int mb = m->mb;
+        const uint16_t *tok = c->stok;
+        const uint8_t *mask = c->smask;
         int *tokz = c->tokz;
         unsigned char *inb = c->inb;
         nb_for((i64)n * (T + 1), NB_LAMBDA(i64 i) {
-            int z = (int)(i / (T + 1)), t = (int)(i % (T + 1)), j = bj[z];
-            tokz[i] = tok[(i64)j * (T + 1) + t];
+            int z = (int)(i / (T + 1)), t = (int)(i % (T + 1));
+            tokz[i] = tok[i];
             if (t < T) {
                 int bit = t + 1;
-                inb[(i64)z * T + t] = (mask[(i64)j * mb + bit / 8] >> (bit % 8)) & 1;
+                inb[(i64)z * T + t] = (mask[(i64)z * mb + bit / 8] >> (bit % 8)) & 1;
             }
         });
     }
@@ -2521,6 +2538,16 @@ static int run_batch(nbg_ctx *c, int n, const uint8_t (*keys)[32], int lane, int
         }
     }
     h2d(c->bj, hj.data(), sizeof(int) * n);
+    {   /* stage this batch's records (n of T + 1 tokens and their mask bytes) from the host lane file: packed into the
+         * workspace's page-locked buffers, then one copy per array for the n slots in use */
+        const size_t tw = (size_t)T + 1, mb = (size_t)m->mb;
+        for (int z = 0; z < n; z++) {
+            memcpy(c->hstok + (size_t)z * tw, m->htok + (size_t)hj[z] * tw, sizeof(uint16_t) * tw);
+            memcpy(c->hsmask + (size_t)z * mb, m->hmask + (size_t)hj[z] * mb, mb);
+        }
+        h2d(c->stok, c->hstok, sizeof(uint16_t) * (size_t)n * tw);
+        h2d(c->smask, c->hsmask, (size_t)n * mb);
+    }
     h2d(c->bkeys, hk.data(), sizeof(u32) * hk.size());
     h2d(c->bkey, keys, (size_t)32 * n);
     /* gradient outputs */

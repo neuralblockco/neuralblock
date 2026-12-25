@@ -7,6 +7,7 @@
 //! global state and do not keep pointers past a call, so different threads may run attempts on one state at once.
 
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::path::Path;
 use std::sync::Arc;
 
 const NH_MAX_TENSORS: usize = 16384;
@@ -311,11 +312,64 @@ impl Profile {
 /// [`Dataset::max_token`] against the profile's V before an attempt).
 pub const ANY_VOCAB: usize = 1 << 16;
 
+// A memory-mapped dataset is read as native u16: the lane format is little-endian, and so must the host be.
+#[cfg(not(target_endian = "little"))]
+compile_error!("nb-pow reads memory-mapped lane data as little-endian u16 and needs a little-endian host");
+
+/// Tokens or mask bytes of a dataset: owned (small datasets, tests), or a read-only map of a split-cache file so that a
+/// lane file of any size costs page cache instead of process memory.
+enum Store<T: Copy> {
+    Owned(Vec<T>),
+    Mapped(memmap2::Mmap, std::marker::PhantomData<T>),
+}
+
+impl<T: Copy> Store<T> {
+    /// The owned values, for code that edits a dataset it built (test vectors); a mapped store is never edited.
+    fn owned_mut(&mut self) -> &mut Vec<T> {
+        match self {
+            Store::Owned(v) => v,
+            Store::Mapped(..) => panic!("a memory-mapped dataset is read-only"),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Store::Owned(v) => v,
+            // SAFETY: a map starts on a page boundary, so it is aligned for T (u16 or u8); its length is a whole number
+            // of T (checked when the map was made); T is a plain integer type, valid for every bit pattern, read as
+            // little-endian on a little-endian host (checked at compile time); the file is a cache file written by
+            // `Dataset::open_lane` and never modified while mapped.
+            Store::Mapped(m, _) => unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<T>(), m.len() / size_of::<T>()) },
+        }
+    }
+}
+
+/// A read-only map of a whole file.
+fn map_file(path: &Path) -> Result<memmap2::Mmap, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: a read-only map; lane files and their split caches are never modified in place (a new lane file is a
+    // new file with a new hash, and a cache file is only ever replaced by a rename).
+    unsafe { memmap2::Mmap::map(&f) }.map_err(|e| format!("cannot map {}: {e}", path.display()))
+}
+
+/// `BLAKE3` of a file, read through a map: a lane file is hashed without loading it into memory.
+pub fn file_id(path: &Path) -> Result<[u8; 32], String> {
+    if std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len() == 0 {
+        return Ok(*blake3::hash(b"").as_bytes());
+    }
+    let m = map_file(path)?;
+    let mut h = blake3::Hasher::new();
+    for c in m.chunks(16 << 20) {
+        h.update(c);
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
 /// A lane's dataset: `N` records of `T + 1` tokens and a loss mask.
 pub struct Dataset {
     t: usize,
-    tok: Vec<u16>,
-    mask: Vec<u8>,
+    tok: Store<u16>,
+    mask: Store<u8>,
     /// The largest token (0 for none), computed once when the dataset is made.
     max_tok: usize,
     /// `BLAKE3` of the lane-file bytes, computed on first use (a job names it, and re-serialising a 444 MB lane file
@@ -343,7 +397,111 @@ impl Dataset {
 
     fn new(t: usize, tok: Vec<u16>, mask: Vec<u8>) -> Dataset {
         let max_tok = tok.iter().copied().max().unwrap_or(0) as usize;
-        Dataset { t, tok, mask, max_tok, id: std::sync::OnceLock::new() }
+        Dataset { t, tok: Store::Owned(tok), mask: Store::Owned(mask), max_tok, id: std::sync::OnceLock::new() }
+    }
+
+    /// Opens a lane file without reading it into memory. The file is mapped; on first use its tokens and mask bytes are
+    /// written once, as two flat files, to `.nbcache/<BLAKE3>.{tok,mask}` beside it (the layout the C reference and the
+    /// device library read), and those are mapped too: the process then holds page cache, not a copy, however large
+    /// the file. `id`, when known, is the file's `BLAKE3` (else it is computed). Where no cache can be written (a
+    /// read-only directory) the dataset is read into memory as before. Tokens at or beyond `vocab` are refused.
+    pub fn open_lane(path: &Path, context: usize, vocab: usize, id: Option<[u8; 32]>) -> Result<Dataset, String> {
+        let mb = (context + 1).div_ceil(8);
+        let rec = 2 * (context + 1) + mb;
+        let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len() as usize;
+        if len == 0 || !len.is_multiple_of(rec) {
+            return Err(format!("lane file size {len} is not a multiple of the record size {rec}"));
+        }
+        let n = len / rec;
+        if n > i32::MAX as usize {
+            return Err("too many records".into());
+        }
+        let id = match id {
+            Some(id) => id,
+            None => file_id(path)?,
+        };
+        let ds = match Dataset::open_split(path, context, n, &id) {
+            Ok(ds) => ds,
+            Err(_) => Dataset::parse_file(&map_file(path)?, context)?, // no cache possible: in memory, as before
+        };
+        if ds.max_token() >= vocab {
+            return Err(format!("lane file holds token {} beyond the vocabulary of {vocab}", ds.max_token()));
+        }
+        let _ = ds.id.set(id);
+        Ok(ds)
+    }
+
+    /// The split cache of a lane file (written on first use), mapped.
+    fn open_split(path: &Path, context: usize, n: usize, id: &[u8; 32]) -> Result<Dataset, String> {
+        use std::io::Write;
+        let mb = (context + 1).div_ceil(8);
+        let tw = 2 * (context + 1);
+        let dir = path.parent().unwrap_or(Path::new(".")).join(".nbcache");
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let (tp, mp, ip) = (dir.join(format!("{hex}.tok")), dir.join(format!("{hex}.mask")), dir.join(format!("{hex}.meta")));
+        let want = format!("nb-split 2 n={n} t={context}");
+        let hash_of = |p: &Path| -> Result<String, String> {
+            let m = map_file(p)?;
+            let mut h = blake3::Hasher::new();
+            for c in m.chunks(16 << 20) {
+                h.update(c);
+            }
+            Ok(h.finalize().to_hex().to_string())
+        };
+        let meta = std::fs::read_to_string(&ip).unwrap_or_default();
+        let sized = |p: &Path, s: usize| std::fs::metadata(p).is_ok_and(|m| m.len() as usize == s);
+        let field = |k: &str| meta.lines().find_map(|l| l.strip_prefix(k)).map(str::to_owned);
+        // A cache is used only if its files still hash to what was recorded when it was written from the pinned lane
+        // file (checked on every open): a damaged or altered cache would make this node compute wrong attempts and
+        // refuse valid blocks, so it is rebuilt instead.
+        let intact = meta.lines().next() == Some(want.as_str())
+            && sized(&tp, n * tw)
+            && sized(&mp, n * mb)
+            && field("tok=").is_some_and(|h| hash_of(&tp).is_ok_and(|x| x == h))
+            && field("mask=").is_some_and(|h| hash_of(&mp).is_ok_and(|x| x == h));
+        let max_tok = match intact {
+            true => field("max=").and_then(|v| v.parse().ok()).ok_or("bad cache meta")?,
+            false => {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let lane = map_file(path)?;
+                let (tt, mt) = (tp.with_extension("tok.tmp"), mp.with_extension("mask.tmp"));
+                let mut tf = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&tt).map_err(|e| e.to_string())?);
+                let mut mf = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&mt).map_err(|e| e.to_string())?);
+                let mut max_tok = 0usize;
+                for r in lane.chunks_exact(tw + mb) {
+                    let toks = &r[..tw];
+                    max_tok = max_tok.max(toks.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).max().unwrap_or(0) as usize);
+                    tf.write_all(toks).map_err(|e| e.to_string())?;
+                    mf.write_all(&r[tw..]).map_err(|e| e.to_string())?;
+                }
+                tf.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+                mf.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+                std::fs::rename(&tt, &tp).map_err(|e| e.to_string())?;
+                std::fs::rename(&mt, &mp).map_err(|e| e.to_string())?;
+                let it = ip.with_extension("meta.tmp");
+                let (th, mh) = (hash_of(&tp)?, hash_of(&mp)?);
+                std::fs::write(&it, format!("{want}\nmax={max_tok}\ntok={th}\nmask={mh}\n")).map_err(|e| e.to_string())?;
+                std::fs::rename(&it, &ip).map_err(|e| e.to_string())?;
+                max_tok
+            }
+        };
+        let (tm, mm) = (map_file(&tp)?, map_file(&mp)?);
+        if tm.len() != n * tw || mm.len() != n * mb {
+            return Err("cache size mismatch".into());
+        }
+        // Each attempt reads one record at a random place: no read-ahead beyond the pages it touches.
+        #[cfg(unix)]
+        {
+            let _ = tm.advise(memmap2::Advice::Random);
+            let _ = mm.advise(memmap2::Advice::Random);
+        }
+        Ok(Dataset {
+            t: context,
+            tok: Store::Mapped(tm, std::marker::PhantomData),
+            mask: Store::Mapped(mm, std::marker::PhantomData),
+            max_tok,
+            id: std::sync::OnceLock::new(),
+        })
     }
 
     fn parse_file(bytes: &[u8], context: usize) -> Result<Dataset, String> {
@@ -387,7 +545,7 @@ impl Dataset {
     }
 
     pub fn records(&self) -> usize {
-        self.tok.len() / (self.t + 1)
+        self.tok.as_slice().len() / (self.t + 1)
     }
 
     /// The lane-file bytes of this dataset (the inverse of [`Dataset::from_file`]).
@@ -395,10 +553,10 @@ impl Dataset {
         let mb = (self.t + 1).div_ceil(8);
         let mut out = Vec::with_capacity(self.records() * (2 * (self.t + 1) + mb));
         for r in 0..self.records() {
-            for &x in &self.tok[r * (self.t + 1)..(r + 1) * (self.t + 1)] {
+            for &x in &self.tok.as_slice()[r * (self.t + 1)..(r + 1) * (self.t + 1)] {
                 out.extend_from_slice(&x.to_le_bytes());
             }
-            out.extend_from_slice(&self.mask[r * mb..(r + 1) * mb]);
+            out.extend_from_slice(&self.mask.as_slice()[r * mb..(r + 1) * mb]);
         }
         out
     }
@@ -412,10 +570,10 @@ impl Dataset {
             let mut rec = Vec::with_capacity(2 * (self.t + 1) + mb);
             for r in 0..self.records() {
                 rec.clear();
-                for &x in &self.tok[r * (self.t + 1)..(r + 1) * (self.t + 1)] {
+                for &x in &self.tok.as_slice()[r * (self.t + 1)..(r + 1) * (self.t + 1)] {
                     rec.extend_from_slice(&x.to_le_bytes());
                 }
-                rec.extend_from_slice(&self.mask[r * mb..(r + 1) * mb]);
+                rec.extend_from_slice(&self.mask.as_slice()[r * mb..(r + 1) * mb]);
                 h.update(&rec);
             }
             *h.finalize().as_bytes()
@@ -423,7 +581,7 @@ impl Dataset {
     }
 
     fn raw(&self) -> NhDataset {
-        NhDataset { n: self.records() as c_int, t: self.t as c_int, tok: self.tok.as_ptr(), mask: self.mask.as_ptr() }
+        NhDataset { n: self.records() as c_int, t: self.t as c_int, tok: self.tok.as_slice().as_ptr(), mask: self.mask.as_slice().as_ptr() }
     }
 
     /// Calls `f` with the C view of the dataset (valid only during the call), for the device library.

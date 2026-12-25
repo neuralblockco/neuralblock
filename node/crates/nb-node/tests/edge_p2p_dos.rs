@@ -257,7 +257,12 @@ fn duplicates_and_orphans_are_not_punished() {
     assert!(wire::still_open(&mut s, &node, &mut seen));
     seen.clear();
     assert!(wire::send(&mut s, &node, "block", &ahead[1].encode()));
-    assert!(wire::still_open(&mut s, &node, &mut seen));
+    // A full node checks blocks on its session's worker thread, so the `getblocks` for the orphan can arrive after the
+    // `pong` of the first ping: keep reading (each round sends a ping and collects what came before its pong).
+    let t0 = std::time::Instant::now();
+    while !seen.iter().any(|c| c == "getblocks") && t0.elapsed() < std::time::Duration::from_secs(10) {
+        assert!(wire::still_open(&mut s, &node, &mut seen), "the session stays open for an orphan");
+    }
     assert!(seen.iter().any(|c| c == "getblocks"), "an orphan is answered with getblocks: {seen:?}");
     for _ in 0..2 {
         assert!(wire::send(&mut s, &node, "block", &ahead[0].encode()));

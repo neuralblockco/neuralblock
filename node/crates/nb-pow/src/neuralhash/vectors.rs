@@ -105,7 +105,7 @@ fn steps_on(
 /// A one-record dataset with record `r` of `ds`.
 fn one_record(ds: &Dataset, r: usize) -> Dataset {
     let (t, mb) = (ds.t, (ds.t + 1).div_ceil(8));
-    Dataset::new(t, ds.tok[r * (t + 1)..(r + 1) * (t + 1)].to_vec(), ds.mask[r * mb..(r + 1) * mb].to_vec())
+    Dataset::new(t, ds.tok.as_slice()[r * (t + 1)..(r + 1) * (t + 1)].to_vec(), ds.mask.as_slice()[r * mb..(r + 1) * mb].to_vec())
 }
 
 /// The text of `R.txt`, `R_s1.txt` or `R_s2.txt`.
@@ -154,14 +154,15 @@ pub fn generate(v: Variant) -> String {
     // D: coverage records, one step of six attempts.
     let (dm, dz, mut dv) = (one_record(&ds, 3), one_record(&ds, 5), one_record(&ds, 0));
     let t = pr.context();
-    assert!(dv.tok.len() > t, "a record holds T + 1 tokens");
-    for (i, tok) in dv.tok.iter_mut().enumerate().take(t + 1) {
+    let dt = dv.tok.owned_mut();
+    assert!(dt.len() > t, "a record holds T + 1 tokens");
+    for (i, tok) in dt.iter_mut().enumerate().take(t + 1) {
         *tok = if i < 250 { (128 * (i % 4) + i / 4) as u16 } else { 0 };
     }
     for i in 250..=t {
-        dv.tok[i] = dv.tok[1];
+        dt[i] = dt[1];
     }
-    dv.mask.iter_mut().for_each(|m| *m = 0xff);
+    dv.mask.owned_mut().iter_mut().for_each(|m| *m = 0xff);
     let mut d = a.clone();
     state_line(&mut out, "D", "init", &d);
     let atts = [

@@ -44,8 +44,8 @@ fn load_dir(dir: &str, context: usize) -> Result<Vec<Arc<Dataset>>, String> {
         if !path.is_file() {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Ok(ds) = Dataset::from_file(&bytes, context, nb_pow::neuralhash::ANY_VOCAB) {
+        // memory-mapped (a split cache beside the file on first use): the lane file is not read into memory
+        if let Ok(ds) = Dataset::open_lane(&path, context, nb_pow::neuralhash::ANY_VOCAB, None) {
             out.push(Arc::new(ds));
         }
     }
