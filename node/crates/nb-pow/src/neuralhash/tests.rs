@@ -394,6 +394,9 @@ fn memory_mapped_lane_refuses_bad_files() {
     let mut short = std::fs::read(&path).unwrap();
     short.pop();
     std::fs::write(&path, &short).unwrap();
-    assert!(Dataset::open_lane(&path, t, 1000, None).is_err(), "a size that is not a whole number of records is refused");
+    assert!(
+        Dataset::open_lane(&path, t, 1000, None).is_err(),
+        "a size that is not a whole number of records is refused"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

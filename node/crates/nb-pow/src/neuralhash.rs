@@ -339,7 +339,9 @@ impl<T: Copy> Store<T> {
             // of T (checked when the map was made); T is a plain integer type, valid for every bit pattern, read as
             // little-endian on a little-endian host (checked at compile time); the file is a cache file written by
             // `Dataset::open_lane` and never modified while mapped.
-            Store::Mapped(m, _) => unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<T>(), m.len() / size_of::<T>()) },
+            Store::Mapped(m, _) => unsafe {
+                std::slice::from_raw_parts(m.as_ptr().cast::<T>(), m.len() / size_of::<T>())
+            },
         }
     }
 }
@@ -438,7 +440,8 @@ impl Dataset {
         let tw = 2 * (context + 1);
         let dir = path.parent().unwrap_or(Path::new(".")).join(".nbcache");
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let (tp, mp, ip) = (dir.join(format!("{hex}.tok")), dir.join(format!("{hex}.mask")), dir.join(format!("{hex}.meta")));
+        let (tp, mp, ip) =
+            (dir.join(format!("{hex}.tok")), dir.join(format!("{hex}.mask")), dir.join(format!("{hex}.meta")));
         let want = format!("nb-split 2 n={n} t={context}");
         let hash_of = |p: &Path| -> Result<String, String> {
             let m = map_file(p)?;
@@ -465,12 +468,17 @@ impl Dataset {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let lane = map_file(path)?;
                 let (tt, mt) = (tp.with_extension("tok.tmp"), mp.with_extension("mask.tmp"));
-                let mut tf = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&tt).map_err(|e| e.to_string())?);
-                let mut mf = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&mt).map_err(|e| e.to_string())?);
+                let mut tf =
+                    std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&tt).map_err(|e| e.to_string())?);
+                let mut mf =
+                    std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&mt).map_err(|e| e.to_string())?);
                 let mut max_tok = 0usize;
                 for r in lane.chunks_exact(tw + mb) {
                     let toks = &r[..tw];
-                    max_tok = max_tok.max(toks.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).max().unwrap_or(0) as usize);
+                    max_tok =
+                        max_tok
+                            .max(toks.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).max().unwrap_or(0)
+                                as usize);
                     tf.write_all(toks).map_err(|e| e.to_string())?;
                     mf.write_all(&r[tw..]).map_err(|e| e.to_string())?;
                 }
@@ -480,7 +488,8 @@ impl Dataset {
                 std::fs::rename(&mt, &mp).map_err(|e| e.to_string())?;
                 let it = ip.with_extension("meta.tmp");
                 let (th, mh) = (hash_of(&tp)?, hash_of(&mp)?);
-                std::fs::write(&it, format!("{want}\nmax={max_tok}\ntok={th}\nmask={mh}\n")).map_err(|e| e.to_string())?;
+                std::fs::write(&it, format!("{want}\nmax={max_tok}\ntok={th}\nmask={mh}\n"))
+                    .map_err(|e| e.to_string())?;
                 std::fs::rename(&it, &ip).map_err(|e| e.to_string())?;
                 max_tok
             }
@@ -581,7 +590,12 @@ impl Dataset {
     }
 
     fn raw(&self) -> NhDataset {
-        NhDataset { n: self.records() as c_int, t: self.t as c_int, tok: self.tok.as_slice().as_ptr(), mask: self.mask.as_slice().as_ptr() }
+        NhDataset {
+            n: self.records() as c_int,
+            t: self.t as c_int,
+            tok: self.tok.as_slice().as_ptr(),
+            mask: self.mask.as_slice().as_ptr(),
+        }
     }
 
     /// Calls `f` with the C view of the dataset (valid only during the call), for the device library.

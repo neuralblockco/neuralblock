@@ -105,7 +105,11 @@ fn steps_on(
 /// A one-record dataset with record `r` of `ds`.
 fn one_record(ds: &Dataset, r: usize) -> Dataset {
     let (t, mb) = (ds.t, (ds.t + 1).div_ceil(8));
-    Dataset::new(t, ds.tok.as_slice()[r * (t + 1)..(r + 1) * (t + 1)].to_vec(), ds.mask.as_slice()[r * mb..(r + 1) * mb].to_vec())
+    Dataset::new(
+        t,
+        ds.tok.as_slice()[r * (t + 1)..(r + 1) * (t + 1)].to_vec(),
+        ds.mask.as_slice()[r * mb..(r + 1) * mb].to_vec(),
+    )
 }
 
 /// The text of `R.txt`, `R_s1.txt` or `R_s2.txt`.
