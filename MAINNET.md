@@ -13,8 +13,14 @@ Nothing is pretrained and nothing was mined before the launch.
 | First lane split | after about 35B tokens |
 | Each later split | every 1B tokens per lane |
 
-Addresses start with `neu1`. Ports: peer-to-peer 7350, work service (miners) 7351, JSON-RPC 7352 (local only).
-Block 1 is valid only from the genesis time announced for the launch; a node started earlier waits for it.
+| Network | Value |
+| --- | --- |
+| Genesis block id (chain id) | `53a8eac48bd9e0f933dc49f7afc5988ca1e25fb2e899cfdf7e0cf7bb5d8a56d6` |
+| Addresses | start with `neu1` |
+| Ports | peer-to-peer 7350, work service (miners) 7351, JSON-RPC 7352 (local only) |
+
+`nb-node --genesis` prints the same values, so you can check a build before it joins. Block 1 is valid only from the genesis time
+announced for the launch; a node started earlier waits for it.
 
 ## Hardware
 
@@ -114,8 +120,12 @@ The full guide (supported GPUs and drivers, Windows and macOS, several GPUs, tun
 
 Point the GPU miner at a pool instead of a node: `nb-miner-gpu --node <pool host>:<port> --user <neu1q... address>.<rig name>`.
 The pool runs the full node; a connected GPU miner may be given small verification jobs (never more than about a quarter
-of its GPU) and is credited for them. The community pool is `pool.neuralblockco.fun:7400`; other pools announce their own
-addresses.
+of its GPU) and is credited for them. The community pool is `pool.neuralblockco.fun:7400` (2% fee, payouts every 10
+blocks; site and statistics at https://pool.neuralblockco.fun); other pools announce their own addresses.
+
+```sh
+nb-miner-gpu --node pool.neuralblockco.fun:7400 --data lanes --user <neu1q... address>.<rig name>
+```
 
 ## Asking the model
 
