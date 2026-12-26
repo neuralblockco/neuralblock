@@ -543,7 +543,7 @@ impl Network {
             genesis: self.genesis(),
             chain: self.chain_params_from(lanes)?,
             // Set in each release once the network has a history (as Bitcoin Core's assumevalid and minimum work).
-            assume_valid: None,
+            assume_valid: assume_valid(self),
             min_chain_work: nb_chain::Work::ZERO,
             sync_min_sources: sync_min_sources(self),
             sync_lone_after_secs: sync_lone_after_secs(self),
@@ -559,11 +559,22 @@ const TESTNET_CHECKPOINTS: [(u32, &str); 3] = [
     (140, "f79646bcdbba287bc639e3f4c4e651a2fc8a2a6d15ea7d799350308cb6b1f509"),
 ];
 
-/// The checkpoints of a network, ascending: testnet's; none yet on mainnet and regtest.
+/// Mainnet checkpoints (node policy, the node rules): a block at a checkpoint height must have the given id, so a
+/// node converges on the launched chain and refuses a fork that does not pass through them (a fork that diverged more
+/// than `MAX_REORG` blocks back cannot be reorged to otherwise). Blocks 1/40/60/80 of the launched chain, ascending.
+const MAINNET_CHECKPOINTS: [(u32, &str); 4] = [
+    (1, "355e54217d5528f5a758cbd8d977b6f081629dcafba8937cb7b2fecf803f481d"),
+    (40, "d350018335eade8423564efaca9a79135749fb7982093717cfb259fb9ac125dc"),
+    (60, "eb2d0b5de48e1b02e19259e9df5673872a8dfe4351f181d603cb5927f090c2ed"),
+    (80, "232e7ec241478092a3ad2b9d649d19952ab0ee605e5edb1d91db3fe30b6a8221"),
+];
+
+/// The checkpoints of a network, ascending: testnet's and mainnet's; none on regtest.
 fn checkpoints(network: Network) -> Vec<(u32, [u8; 32])> {
     let list: &[(u32, &str)] = match network {
         Network::Testnet => &TESTNET_CHECKPOINTS,
-        Network::Mainnet | Network::Regtest => &[],
+        Network::Mainnet => &MAINNET_CHECKPOINTS,
+        Network::Regtest => &[],
     };
     list.iter()
         .map(|(h, id)| {
@@ -574,6 +585,15 @@ fn checkpoints(network: Network) -> Vec<(u32, [u8; 32])> {
             (*h, out)
         })
         .collect()
+}
+
+/// The release's assumevalid anchor (Bitcoin Core style): the highest checkpoint, below which a syncing node need not
+/// re-verify every share. Mainnet only; testnet and regtest keep full verification from genesis.
+fn assume_valid(network: Network) -> Option<(u32, [u8; 32])> {
+    match network {
+        Network::Mainnet => checkpoints(network).last().copied(),
+        Network::Testnet | Network::Regtest => None,
+    }
 }
 
 /// The regtest network parameters (tests and local runs).
@@ -594,15 +614,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkpoints_are_ascending_above_genesis_and_only_on_testnet() {
+    fn checkpoints_are_ascending_above_genesis() {
+        for net in [Network::Testnet, Network::Mainnet] {
+            let c = checkpoints(net);
+            assert!(!c.is_empty());
+            assert!(c.windows(2).all(|w| w[0].0 < w[1].0), "ascending");
+            assert!(c.iter().all(|c| c.0 > 0 && c.1 != [0; 32]), "above the genesis block, real ids");
+        }
         let t = checkpoints(Network::Testnet);
         assert_eq!(t.iter().map(|c| c.0).collect::<Vec<_>>(), vec![40, 100, 140]);
-        assert!(t.windows(2).all(|w| w[0].0 < w[1].0), "ascending");
-        assert!(t.iter().all(|c| c.0 > 0 && c.1 != [0; 32]), "above the genesis block, real ids");
         let hex: String = t[2].1.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, TESTNET_CHECKPOINTS[2].1, "the id bytes are the hex as printed by getblockhash");
-        assert!(checkpoints(Network::Mainnet).is_empty());
         assert!(checkpoints(Network::Regtest).is_empty());
+    }
+
+    // Mainnet carries the launched chain's checkpoints (1/40/60/80) and uses the highest as the assumevalid anchor;
+    // testnet and regtest keep no assumevalid. The checkpoint ids round-trip to the hashes getblockhash prints.
+    #[test]
+    fn mainnet_checkpoints_and_assume_valid() {
+        let cp = checkpoints(Network::Mainnet);
+        assert_eq!(cp.iter().map(|c| c.0).collect::<Vec<_>>(), vec![1, 40, 60, 80]);
+        assert_eq!(hex(&cp[0].1), "355e54217d5528f5a758cbd8d977b6f081629dcafba8937cb7b2fecf803f481d");
+        assert_eq!(hex(&cp[3].1), "232e7ec241478092a3ad2b9d649d19952ab0ee605e5edb1d91db3fe30b6a8221");
+        assert_eq!(assume_valid(Network::Mainnet), cp.last().copied());
+        assert_eq!(assume_valid(Network::Mainnet).map(|c| c.0), Some(80));
+        assert_eq!(assume_valid(Network::Testnet), None);
+        assert_eq!(assume_valid(Network::Regtest), None);
+        let ds = Arc::new(nb_pow::neuralhash::Dataset::test(&Profile::parse(PROFILE_S6).unwrap(), 1));
+        let p = Network::mainnet_params_with(DataTree::uniform(ds, 7));
+        assert_eq!(p.checkpoints, cp);
+        assert_eq!(p.assume_valid, cp.last().copied());
     }
 
     fn hex(bytes: &[u8]) -> String {
