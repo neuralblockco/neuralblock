@@ -54,7 +54,7 @@ jobs:
           rustup default 1.99.1
       - name: Plain Linux x86_64 binaries
         run: |
-          NB_CARGO_ARGS="-p nb-node -p nb-wallet -p nb-miner-cpu -p nb-seeder" bash scripts/release-build.sh
+          NB_CARGO_ARGS="--bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder" bash scripts/release-build.sh
           mkdir -p dist/linux-x86_64
           cp node/target/release/{nb-node,nb-wallet,nb-miner-cpu,nb-seeder} dist/linux-x86_64/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

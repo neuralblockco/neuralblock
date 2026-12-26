@@ -50,7 +50,7 @@ jobs:
             echo CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix
           } >> "$GITHUB_ENV"
       - name: Build the full CLI set
-        run: NB_CARGO_ARGS="-p nb-node -p nb-wallet -p nb-miner-cpu -p nb-seeder" bash scripts/release-build.sh
+        run: NB_CARGO_ARGS="--bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder" bash scripts/release-build.sh
       - name: Collect
         run: |
           mkdir -p dist/${{ matrix.name }}
