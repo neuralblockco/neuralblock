@@ -664,7 +664,7 @@ mod tokenizer_tests {
         assert_eq!(rest, ["--run"]);
         let (_, none) = take_args(&["--run"].map(String::from)).unwrap();
         assert_eq!(none.audit_every, None);
-        assert!(AUDIT_EVERY_DEFAULT >= 1);
+        const _: () = assert!(AUDIT_EVERY_DEFAULT >= 1);
         assert!(take_args(&["--audit-every", "lots"].map(String::from)).is_err());
     }
 
