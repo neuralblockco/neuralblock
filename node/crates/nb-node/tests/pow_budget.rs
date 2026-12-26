@@ -127,7 +127,7 @@ fn records(probe: &nb_chain::ChainState, good: bool, count: usize) -> Vec<ShareR
     let genesis = probe.state_at(0).unwrap();
     let tip = probe.tip().header;
     let bits = probe.params.lane_bits(&genesis, 0).unwrap();
-    let target = share_target(&Target::from_bits(bits).unwrap(), probe.params.share_ratio(false));
+    let target = share_target(&Target::from_bits(bits).unwrap(), probe.params.share_ratio(false, 0));
     // Bound tickets of height 1: on the genesis model, bound to the empty sum (no model step yet).
     let mut out: Vec<ShareRecord> = (0u64..)
         .map(|nonce| ShareRecord { lane: 0, time: tip.time, nonce, commit: [0xAB; 28], rflags: 3 })

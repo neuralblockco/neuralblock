@@ -47,7 +47,7 @@ fn a_round_keeps_as_many_records_as_a_block_may_list() {
     network.chain.share_ratio = [5_000, 2_500];
     let node = open_with(&dir, network, false);
     extend(&node, 2, 600);
-    assert_eq!(node.network().chain.max_listed(false), 10_000);
+    assert_eq!(node.network().chain.max_listed(false, 0), 10_000);
     // The round the next block (height 3) lists: share headers whose parent is block 1, attempts at height 2.
     let parent = node.block_at(1).expect("block 1").id();
     let rflags = node.network().chain.bind_flags(2);

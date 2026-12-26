@@ -273,7 +273,7 @@ fn kind_four_evidence_is_checked_only_for_records_this_node_holds() {
     let s = &b.state;
     let (tip, st, h) = (s.tip_id(), s.tip_state(), s.height() + 1);
     let bits = s.params.lane_bits(&st, 0).unwrap();
-    let target = share_target(&Target::from_bits(bits).unwrap(), s.params.share_ratio(false));
+    let target = share_target(&Target::from_bits(bits).unwrap(), s.params.share_ratio(false, 0));
     let rflags = s.params.bind_flags(h);
     let failing = |from: u64| {
         (from..)

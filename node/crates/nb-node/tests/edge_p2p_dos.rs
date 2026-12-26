@@ -278,7 +278,7 @@ fn duplicates_and_orphans_are_not_punished() {
 /// The next block of `node` listing one more share record than MAX_LISTED.
 fn over_the_cap(node: &Node) -> Block {
     let mut b = Builder::of(node);
-    b.shares = node.network().chain.max_listed(false) + 4;
+    b.shares = node.network().chain.max_listed(false, 0) + 4;
     b.blocks(2, 600).into_iter().for_each(|blk| {
         node.accept_block(blk).unwrap();
     });
@@ -287,7 +287,7 @@ fn over_the_cap(node: &Node) -> Block {
     let bits = s.params.lane_bits(&s.state_at(s.height() - 1).unwrap(), 0).unwrap();
     let mut v = b.pending.clone();
     v.sort_by_key(|r| r.key(q, bits));
-    v.truncate(node.network().chain.max_listed(false) + 1);
+    v.truncate(node.network().chain.max_listed(false, 0) + 1);
     demo::unmined(s, 0, vec![], v, 600)
 }
 

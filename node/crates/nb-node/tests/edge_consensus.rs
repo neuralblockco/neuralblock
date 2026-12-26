@@ -144,7 +144,7 @@ fn share_lists_at_and_over_max_listed() {
     for blk in b.blocks(2, 600) {
         node.accept_block(blk).unwrap();
     }
-    let max = node.network().chain.max_listed(false);
+    let max = node.network().chain.max_listed(false, 0);
     assert_eq!(b.pending.len(), 12);
     let over = listing(&b, max + 1);
     assert_eq!(over.shares.len(), max + 1);
@@ -227,7 +227,7 @@ fn bad_pair() -> (Block, Block) {
     let genesis = s.state_at(0).unwrap();
     let tip = s.tip().header;
     let bits = s.params.lane_bits(&genesis, 0).unwrap();
-    let target = share_target(&Target::from_bits(bits).unwrap(), s.params.share_ratio(false));
+    let target = share_target(&Target::from_bits(bits).unwrap(), s.params.share_ratio(false, 0));
     let bad = (0u64..)
         .map(|nonce| ShareRecord { lane: 0, time: tip.time, nonce, commit: [0xAB; 28], rflags: 3 })
         .find(|r| !target.admits(&s.params.ticket(&genesis, 1, 0, &r.key(tip.parent, bits))))
