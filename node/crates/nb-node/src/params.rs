@@ -507,11 +507,14 @@ impl Network {
             treasury_lock: MAINNET_TREASURY_LOCK,
             treasury_lock_type: LOCK_MLDSA65,
             share_ratio: [8_800, 2_800],
-            // Scheduled SHARE_RATIO cut: from height 108 the ratio is 1,000 (pre-stack) / 320 (post-stack), so the node
-            // verifies ~8.8x fewer shares per block and keeps up with the submission rate. Height-gated so blocks below
-            // 108 stay valid at 8,800. Settable: change the height/values here only. MAX_LISTED (2R) and the minimum
-            // share list (R/2, R/4) track it automatically.
-            share_ratio_at: Some((108, [1_000, 320])),
+            // Scheduled SHARE_RATIO cut: from the activation height the ratio is 1,000 (pre-stack) / 320 (post-stack),
+            // so the node verifies ~8.8x fewer shares per block and keeps up with the submission rate. Height-gated so
+            // blocks below it stay valid at 8,800. Settable: change the height/values here only. MAX_LISTED (2R) and
+            // the minimum share list (R/2, R/4) track it automatically. Activation 125 (2026-12-26): just above the
+            // live tip (~114 after the pool outage), so blocks 108-124 stay R=8,800 — matching the chain and pool as
+            // built before the cut — and node + pool switch to R=1,000 together at 125, where the harder share target
+            // yields ~8.8x fewer shares per round. The base 8,800/2,800 stays until then; the cut is this option.
+            share_ratio_at: Some((125, [1_000, 320])),
             stack_attempts: 19_531_250,
             stack_at: None,
             root_split_attempts: 14_648_438,
