@@ -510,11 +510,12 @@ impl Network {
             // Scheduled SHARE_RATIO cut: from the activation height the ratio is 1,000 (pre-stack) / 320 (post-stack),
             // so the node verifies ~8.8x fewer shares per block and keeps up with the submission rate. Height-gated so
             // blocks below it stay valid at 8,800. Settable: change the height/values here only. MAX_LISTED (2R) and
-            // the minimum share list (R/2, R/4) track it automatically. Activation 125 (2026-12-26): just above the
-            // live tip (~114 after the pool outage), so blocks 108-124 stay R=8,800 — matching the chain and pool as
-            // built before the cut — and node + pool switch to R=1,000 together at 125, where the harder share target
-            // yields ~8.8x fewer shares per round. The base 8,800/2,800 stays until then; the cut is this option.
-            share_ratio_at: Some((125, [1_000, 320])),
+            // the minimum share list (R/2, R/4) track it automatically — the straddle block's minimum is capped at
+            // MAX_LISTED so it stays minable (nb-chain). Activation 120 (2026-12-26): the node was paused at tip 119
+            // and the cut set to the very next block, so mining resumes straight into R=1,000 — the harder share
+            // target yields ~8.8x fewer shares per round, recovering the node from the 17,600-share R=8,800 rounds
+            // that had stalled it. Blocks <=119 stay R=8,800 (matching the chain as built); 120 is the straddle.
+            share_ratio_at: Some((120, [1_000, 320])),
             stack_attempts: 19_531_250,
             stack_at: None,
             root_split_attempts: 14_648_438,
