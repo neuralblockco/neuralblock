@@ -1,8 +1,12 @@
 name: fast-node
 
-# Fast path to a testable Linux x86_64 CUDA nb-node: runs the node's unit tests, then builds only nb-node with the
-# GPU replay backend (no GPU on the runner; it self-tests its devices against the reference at start). Triggered on
-# push to its branch or on demand. The full CI (checks, docker, GPU miner, every platform) still runs via ci.yml.
+# Fast path for the node-audit-checkpoint branch, in stages that gate each other:
+#   1. chain-tests  — the whole nb-chain consensus suite (the SHARE_RATIO schedule, the minimum-share list, reorgs,
+#      growth); CPU only, the quick critical check.
+#   2. node-tests   — the full nb-node and nb-work suites (both changed), plus clippy as errors on the changed crates.
+#   3. release      — only if both test stages pass: a plain Linux x86_64 build (nb-node, nb-wallet, nb-miner-cpu,
+#      nb-seeder) and a CUDA nb-node for the GPU node (the runner has no GPU; the backend self-tests at start).
+# The full every-platform CI still runs via ci.yml. The full Windows + Linux binaries are the separate fast-release.yml.
 on:
   push:
     branches: ['node-audit-checkpoint']
@@ -12,7 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  fast-node:
+  chain-tests:
+    name: Checkpoint 1 - nb-chain consensus tests
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,10 +25,43 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
-      - name: Unit tests (checkpoints, assumevalid, audit-every; no GPU needed)
+      - name: nb-chain tests (SHARE_RATIO schedule, min-share list, reorgs, growth)
+        run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml -p nb-chain
+
+  node-tests:
+    name: Checkpoint 2 - full nb-node and nb-work tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
         run: |
-          cargo test --locked --manifest-path node/Cargo.toml -p nb-node --lib -- \
-            checkpoints_are_ascending mainnet_checkpoints_and_assume_valid audit_every_option
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup default 1.99.1
+      - name: Clippy (warnings as errors) on the changed crates
+        run: cargo clippy --locked --manifest-path node/Cargo.toml -p nb-chain -p nb-node -p nb-work --all-targets -- -D warnings
+      - name: Full nb-node and nb-work tests
+        run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml -p nb-node -p nb-work
+
+  release:
+    name: Release - Linux x86_64 and CUDA nb-node (GPU node)
+    needs: [chain-tests, node-tests]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Plain Linux x86_64 binaries
+        run: |
+          NB_CARGO_ARGS="-p nb-node -p nb-wallet -p nb-miner-cpu -p nb-seeder" bash scripts/release-build.sh
+          mkdir -p dist/linux-x86_64
+          cp node/target/release/{nb-node,nb-wallet,nb-miner-cpu,nb-seeder} dist/linux-x86_64/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-linux-x86_64
+          path: dist/linux-x86_64/
+          retention-days: 14
       - name: CUDA toolkit 12.9 (compiler and static runtime only)
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
@@ -32,17 +70,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9
           echo /usr/local/cuda-12.9/bin >> "$GITHUB_PATH"
           echo CUDA_PATH=/usr/local/cuda-12.9 >> "$GITHUB_ENV"
-      - name: Release build (CUDA, nb-node only)
+      - name: CUDA nb-node (GPU node)
         run: |
           nvcc --version | tail -1
           NB_CARGO_ARGS="-p nb-node --features nb-node/cuda" bash scripts/release-build.sh
-      - name: Collect binary
-        run: |
-          mkdir -p dist
-          cp node/target/release/nb-node dist/
-          ls -la dist
+          mkdir -p dist/gpu && cp node/target/release/nb-node dist/gpu/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nb-node-linux-x86_64-cuda
-          path: dist/
+          path: dist/gpu/
           retention-days: 14

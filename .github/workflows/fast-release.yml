@@ -1,0 +1,68 @@
+name: fast-release
+
+# Second fast release: the full CLI binaries for Linux and Windows x86_64 (nb-node, nb-wallet, nb-miner-cpu,
+# nb-seeder). nb-node is the ledger binary too (a ledger node is nb-node run in ledger mode). Linux builds natively;
+# Windows cross-compiles with mingw-w64 (x86_64-pc-windows-gnu), the same way ci.yml does. Run on demand once the
+# fast-node test stages are green; GPU/CUDA binaries come from fast-node.yml, macOS from the local release process.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chain-tests:
+    name: nb-chain consensus tests (gate)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: nb-chain tests (the edited consensus package)
+        run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml -p nb-chain
+
+  binaries:
+    name: Full CLI binaries (${{ matrix.name }})
+    needs: chain-tests
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, target: '' }
+          - { name: windows-x86_64, target: x86_64-pc-windows-gnu }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Windows cross toolchain (mingw-w64)
+        if: matrix.name == 'windows-x86_64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          rustup target add x86_64-pc-windows-gnu
+          {
+            echo NB_TARGET=x86_64-pc-windows-gnu
+            echo CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix
+            echo CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix
+          } >> "$GITHUB_ENV"
+      - name: Build the full CLI set
+        run: NB_CARGO_ARGS="-p nb-node -p nb-wallet -p nb-miner-cpu -p nb-seeder" bash scripts/release-build.sh
+      - name: Collect
+        run: |
+          mkdir -p dist/${{ matrix.name }}
+          d=node/target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          if [ "${{ matrix.name }}" = windows-x86_64 ]; then
+            cp "$d"/nb-node.exe "$d"/nb-wallet.exe "$d"/nb-miner-cpu.exe "$d"/nb-seeder.exe dist/${{ matrix.name }}/
+          else
+            cp "$d"/nb-node "$d"/nb-wallet "$d"/nb-miner-cpu "$d"/nb-seeder dist/${{ matrix.name }}/
+          fi
+          ls -la dist/${{ matrix.name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-${{ matrix.name }}
+          path: dist/${{ matrix.name }}/
+          retention-days: 14
