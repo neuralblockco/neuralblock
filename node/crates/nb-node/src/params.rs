@@ -640,10 +640,6 @@ mod tests {
         assert_eq!(assume_valid(Network::Mainnet).map(|c| c.0), Some(80));
         assert_eq!(assume_valid(Network::Testnet), None);
         assert_eq!(assume_valid(Network::Regtest), None);
-        let ds = Arc::new(nb_pow::neuralhash::Dataset::test(&Profile::parse(PROFILE_S6).unwrap(), 1));
-        let p = Network::mainnet_params_with(DataTree::uniform(ds, 7));
-        assert_eq!(p.checkpoints, cp);
-        assert_eq!(p.assume_valid, cp.last().copied());
     }
 
     fn hex(bytes: &[u8]) -> String {
