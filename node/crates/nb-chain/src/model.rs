@@ -558,7 +558,7 @@ impl ChainParams {
         let kmin = if exempt.is_some() {
             0
         } else {
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, st_pp.height);
             let full = ratio / if slow { SLOW_SHARE_DIV } else { MIN_SHARE_DIV };
             let k = (full as u128 * round_secs.clamp(0, spacing) as u128 / spacing as u128) as usize;
             if late { k / 2 } else { k }
@@ -608,13 +608,13 @@ impl ChainParams {
             if st_p.event_applied {
                 return Err(ProofError::Shape("the two blocks of a growth event's activation list no share"));
             }
-            if shares.len() > self.max_listed(st_p.stacked) {
+            if shares.len() > self.max_listed(st_p.stacked, st_p.height) {
                 return Err(ProofError::Shape("too many share records"));
             }
             // Shares belong to the round of the parent: attempts on headers whose parent is `PP`, evaluated on
             // M(PP) bound to Σ*(PP), with the lane targets of children of PP.
             let pp_id = parent.parent;
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, st_pp.height);
             let rflags = self.bind_flags(height - 1);
             for r in shares {
                 let l = r.lane as usize;
@@ -1021,7 +1021,7 @@ impl ChainParams {
     ) -> Result<Vec<u8>, ProofError> {
         let mut sum = GradSum::new(st_pp.model.profile());
         if !shares.is_empty() {
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, st_pp.height);
             let mut keyed = Vec::with_capacity(shares.len());
             for r in shares {
                 let l = r.lane as usize;

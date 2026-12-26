@@ -38,6 +38,8 @@ mod tests_ledger;
 #[cfg(test)]
 mod tests_min_shares;
 #[cfg(test)]
+mod tests_share_ratio;
+#[cfg(test)]
 mod tests_regress_a;
 #[cfg(test)]
 mod tests_regress_b;

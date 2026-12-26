@@ -129,7 +129,7 @@ impl Node {
             return Ok(0);
         }
         // The node lock is released: waiting for tokens and the attempts take time.
-        let ratio = params.share_ratio(st.stacked);
+        let ratio = params.share_ratio(st.stacked, st.height);
         // The shape checks and the budget, record by record; then one replay of every new record.
         let mut todo: Vec<(&ShareRecord, [u8; 32], u32)> = Vec::new();
         for record in &fresh {

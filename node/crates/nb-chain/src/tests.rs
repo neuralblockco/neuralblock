@@ -140,7 +140,7 @@ fn share_list_rules() {
     let (b2, extra2) = demo::mine(&s, 0, vec![], vec![], 600, 10);
     s.connect_block(&b2).unwrap();
     let ordered = s.valid_shares(extra2.clone());
-    assert_eq!(ordered.len(), s.params.max_listed(false)); // 8 of 10: the cap, 2 R
+    assert_eq!(ordered.len(), s.params.max_listed(false, 0)); // 8 of 10: the cap, 2 R
     let with = |s: &ChainState, list: Vec<ShareRecord>| {
         let (b, _) = demo::mine(s, 0, vec![], list, 600, 0);
         b

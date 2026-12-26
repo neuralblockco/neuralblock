@@ -305,7 +305,7 @@ impl Node {
         let shares: Vec<_> = sample.iter().map(|(i, _, _)| block.shares[*i]).collect();
         std::thread::spawn(move || {
             let params = &node.network.chain;
-            let ratio = params.share_ratio(st_pp.stacked);
+            let ratio = params.share_ratio(st_pp.stacked, st_pp.height);
             let (mut checked, mut bad) = (0u64, 0u64);
             for ((_, key, v), r) in sample.iter().zip(&shares) {
                 let lane = r.lane as usize;

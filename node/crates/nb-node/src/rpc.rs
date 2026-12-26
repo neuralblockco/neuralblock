@@ -491,7 +491,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
                 let over = times.len().saturating_sub(nb_chain::params::RECENT_TIMES);
                 times.drain(..over);
                 let slow = nb_chain::slow_chain(&times, inner.state.params.target_spacing.max(1));
-                let ratio = inner.state.params.share_ratio(tip.stacked);
+                let ratio = inner.state.params.share_ratio(tip.stacked, tip.height);
                 let div = if slow { nb_chain::params::SLOW_SHARE_DIV } else { nb_chain::params::MIN_SHARE_DIV };
                 (min, held, inner.work.records(&inner.state.tip_id()).len(), ratio / div, tip.time)
             };
@@ -502,7 +502,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("openheld".to_string(), Value::Number(open_held as i64));
             map.insert("openkfull".to_string(), Value::Number(open_full.min(i64::MAX as u64) as i64));
             map.insert("tiptime".to_string(), Value::Number(tip_time.min(i64::MAX as u64) as i64));
-            let ratio = { node.network().chain.share_ratio(node.tip_state().stacked) };
+            let ratio = { node.network().chain.share_ratio(node.tip_state().stacked, node.tip_state().height) };
             map.insert("shareratio".to_string(), Value::Number(ratio.min(i64::MAX as u64) as i64));
             Ok(Value::Object(map))
         }

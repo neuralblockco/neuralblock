@@ -40,6 +40,7 @@ pub fn regtest_params(genesis_time: u64) -> ChainParams {
         treasury_lock: TREASURY_LOCK,
         treasury_lock_type: LOCK_MLDSA65,
         share_ratio: [4, 2],
+        share_ratio_at: None,
         stack_attempts: 40,
         stack_at: None,
         root_split_attempts: 20,
@@ -144,7 +145,7 @@ pub fn mine(
         }
     }
     // Further attempts of the same round (same parent, other nonces) that meet the share target.
-    let st_target = share_target(&target, state.params.share_ratio(st.stacked));
+    let st_target = share_target(&target, state.params.share_ratio(st.stacked, st.height));
     let mut records = Vec::new();
     let mut h = b.header;
     h.nonce = 1 << 32;

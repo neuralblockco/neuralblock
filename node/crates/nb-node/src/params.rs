@@ -450,6 +450,7 @@ impl Network {
                 p.profile_base = Profile::parse(PROFILE_P6).expect("profile P6");
                 p.profiles_stacked = PROFILES_P24.iter().map(|t| Profile::parse(t).expect("profile P24")).collect();
                 (p.share_ratio, p.max_delta_bytes) = (TESTNET_SHARE_RATIO, TESTNET_MAX_DELTA_BYTES);
+                p.share_ratio_at = None; // the mainnet SHARE_RATIO schedule does not apply to testnet's own chain
                 p.min_shares_from = Some(TESTNET_MIN_SHARES_FROM);
                 Ok(p)
             }
@@ -506,12 +507,20 @@ impl Network {
             treasury_lock: MAINNET_TREASURY_LOCK,
             treasury_lock_type: LOCK_MLDSA65,
             share_ratio: [8_800, 2_800],
+            // Scheduled SHARE_RATIO cut: from height 108 the ratio is 1,000 (pre-stack) / 320 (post-stack), so the node
+            // verifies ~8.8x fewer shares per block and keeps up with the submission rate. Height-gated so blocks below
+            // 108 stay valid at 8,800. Settable: change the height/values here only. MAX_LISTED (2R) and the minimum
+            // share list (R/2, R/4) track it automatically.
+            share_ratio_at: Some((108, [1_000, 320])),
             stack_attempts: 19_531_250,
             stack_at: None,
             root_split_attempts: 14_648_438,
             split_attempts: 976_563,
             max_lanes: 128,
-            checkpoint_every: 12,
+            // State checkpoint / growth-alignment cadence. 6 (was 12): the node saves state and re-verifies only the
+            // blocks since the last multiple of 6 on restart, halving restart re-verify time. Growth events still
+            // activate at a multiple of this; none have occurred, so the alignment change is harmless.
+            checkpoint_every: 6,
             verify_bind: 2,
             max_delta_bytes: 64 << 20,
             min_shares_from: Some(MAINNET_MIN_SHARES_FROM),

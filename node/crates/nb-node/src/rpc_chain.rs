@@ -241,8 +241,8 @@ pub(crate) fn submitshares(node: &Node, params: &[Value]) -> Result<Value, RpcEr
     let list =
         params.get(1).and_then(Value::as_array).ok_or_else(|| RpcError::new(-32602, "records must be an array"))?;
     // MAX_LISTED of the tip's shape (the shape of every live round but across the stack event's two share-less blocks).
-    let stacked = node.tip_state().stacked;
-    let max = node.network().chain.max_listed(stacked).min(MAX_SHARES_PER_BLOCK);
+    let ts = node.tip_state();
+    let max = node.network().chain.max_listed(ts.stacked, ts.height).min(MAX_SHARES_PER_BLOCK);
     if list.is_empty() || list.len() > max {
         return Err(RpcError::new(-32602, format!("a call carries 1 to {max} records")));
     }
