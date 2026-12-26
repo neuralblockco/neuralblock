@@ -270,7 +270,7 @@ fn gaming_a_fake_slow_chain_or_late_block_needs_timestamps_beyond_the_future_lim
 }
 
 // The minimum-share list tracks a scheduled SHARE_RATIO change: `k_full = R/2` uses the grandparent's ratio
-// (`share_ratio(st_pp.stacked, st_pp.height)`), so when the ratio is cut at an activation height the required minimum
+// (`share_ratio of the round block P`), so when the ratio is cut at an activation height the required minimum
 // falls with it — the throughput cut must not leave the old, now-unmeetable minimum in force. Ratio 40 -> 20 at
 // height 5, so a full 600 s round needs 20 shares while the grandparent is below 5 and 10 once it is at or above 5.
 #[test]

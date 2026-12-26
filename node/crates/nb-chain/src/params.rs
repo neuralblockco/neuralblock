@@ -141,10 +141,12 @@ pub struct ChainParams {
 }
 
 impl ChainParams {
-    /// The share ratio of the model before (`false`) or after (`true`) the stack event, for the round whose block is
-    /// at `height`. Applies the scheduled change (`share_ratio_at`) from its activation height. Every consensus caller
-    /// passes the round-block height (the grandparent `st_pp.height` for share checks, the parent `st_p.height` for the
-    /// list cap — matching the existing `stacked` keying) so producer and validator agree exactly across the boundary.
+    /// The share ratio of the model before (`false`) or after (`true`) the stack event, at chain `height`. Applies the
+    /// scheduled change (`share_ratio_at`) from its activation height. `BlockState` does not store a height, so each
+    /// consensus caller passes the height the spec keys to: a share check uses the round block `P`'s height (the shares
+    /// of `P`'s round use `SHARE_RATIO(height(P))`, §5), and `max_listed` uses the listing block's own height
+    /// `height(B)` (§5). Producer and validator derive the same height, so a block straddling the activation validates
+    /// identically on every node.
     pub fn share_ratio(&self, stacked: bool, height: u32) -> u64 {
         match self.share_ratio_at {
             Some((at, r)) if height >= at => r[stacked as usize],

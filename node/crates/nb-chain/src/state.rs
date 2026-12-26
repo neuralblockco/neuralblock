@@ -435,7 +435,7 @@ impl ChainState {
         }
         let q = self.tip().header.parent;
         let Some((st, h)) = self.share_round(&q) else { return Vec::new() };
-        let ratio = self.params.share_ratio(st.stacked, st.height);
+        let ratio = self.params.share_ratio(st.stacked, h);
         let rflags = self.params.bind_flags(h);
         let mut keyed: Vec<([u8; 32], ShareRecord)> = Vec::new();
         for r in candidates {
@@ -455,7 +455,7 @@ impl ChainState {
         }
         keyed.sort_unstable_by_key(|a| a.0);
         keyed.dedup_by(|a, b| a.0 == b.0);
-        keyed.truncate(self.params.max_listed(tip.stacked, tip.height));
+        keyed.truncate(self.params.max_listed(tip.stacked, self.height() + 1));
         keyed.into_iter().map(|(_, r)| r).collect()
     }
 

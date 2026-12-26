@@ -253,7 +253,7 @@ impl Node {
                 if record.rflags != params.bind_flags(h) {
                     return Verdict::Holds;
                 }
-                let t = share_target(&Target::from_bits(bits).expect("lane bits"), params.share_ratio(st.stacked, st.height));
+                let t = share_target(&Target::from_bits(bits).expect("lane bits"), params.share_ratio(st.stacked, h));
                 let Some(ticket) = params.ticket_checked(&st, h, l, &record.key(parent, bits)) else {
                     return Verdict::Unknown;
                 };
@@ -289,7 +289,7 @@ impl Node {
                         let Ok(bits) = params.lane_bits(st_pp, l) else { return Verdict::Holds };
                         let t = share_target(
                             &Target::from_bits(bits).expect("lane bits"),
-                            params.share_ratio(st_pp.stacked, st_pp.height),
+                            params.share_ratio(st_pp.stacked, height - 1),
                         );
                         if r.rflags != params.bind_flags(height - 1) {
                             return Verdict::Holds;

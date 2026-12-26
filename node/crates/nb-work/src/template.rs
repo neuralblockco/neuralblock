@@ -431,7 +431,7 @@ impl Work {
 
         let bits = state.next_bits(lane as usize).map_err(|e| e.to_string())?;
         let target = Target::from_bits(bits).map_err(|e| e.to_string())?;
-        let round_target = share_target(&target, state.params.share_ratio(tip.stacked, tip.height));
+        let round_target = share_target(&target, state.params.share_ratio(tip.stacked, height));
         // The later of the clock and the median time plus one, so the header time passes the median rule when the
         // clock lags. A job on the same tip as the newest one starts one second after it, so it gives new nonces even
         // when the clock has not moved; at most 60 s ahead of the clock.
@@ -551,7 +551,7 @@ impl Work {
         let n = self.extranonce_size as usize;
         let bits = state.params.lane_bits(&st_pp, lane as usize).map_err(|e| e.to_string())?;
         let target = Target::from_bits(bits).map_err(|e| e.to_string())?;
-        let round_target = share_target(&target, state.params.share_ratio(st_pp.stacked, st_pp.height));
+        let round_target = share_target(&target, state.params.share_ratio(st_pp.stacked, h));
         let id = self.next_id;
         self.next_id += 1;
         let dataset = state.params.dataset(st_pp.stacked, st_pp.lanes(), lane as usize, h);

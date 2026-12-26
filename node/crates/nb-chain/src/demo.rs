@@ -145,7 +145,7 @@ pub fn mine(
         }
     }
     // Further attempts of the same round (same parent, other nonces) that meet the share target.
-    let st_target = share_target(&target, state.params.share_ratio(st.stacked, st.height));
+    let st_target = share_target(&target, state.params.share_ratio(st.stacked, height));
     let mut records = Vec::new();
     let mut h = b.header;
     h.nonce = 1 << 32;

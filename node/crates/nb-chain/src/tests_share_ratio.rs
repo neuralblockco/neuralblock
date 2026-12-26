@@ -58,8 +58,8 @@ fn ratio_switches_at_activation() {
     }
 }
 
-// The list cap binds at exactly the activation height. A block's list is capped by its parent's height
-// (`max_listed(st_p.stacked, st_p.height)`), and `valid_shares` keys off the tip (the next block's parent) the same
+// The list cap binds at exactly the activation height. A block's list is capped by its own height
+// (`max_listed(st_p.stacked, height(B))`), and `valid_shares` keys off the tip (the next block's parent) the same
 // way, so the two always agree. With the activation at 4, a block whose parent is at height < 4 may list up to 8
 // (2 * 4) and one whose parent is at height >= 4 up to 4 (2 * 2). The rejection of an over-long list is covered by
 // `tests::share_list_rules`; what is new here is that the cap *value* follows the height.
@@ -71,15 +71,15 @@ fn list_cap_binds_at_activation() {
     let mut saw_new = false;
     for _ in 0..7 {
         // The block about to be mined has the current tip as its parent, so the cap is the tip height's cap.
-        let parent_h = s.height();
-        let want = s.params.max_listed(false, parent_h);
-        assert_eq!(want, if parent_h >= 4 { 4 } else { 8 }, "cap tracks the parent height {parent_h}");
+        let bh = s.height() + 1;
+        let want = s.params.max_listed(false, bh);
+        assert_eq!(want, if bh >= 4 { 4 } else { 8 }, "cap tracks the parent height {bh}");
         let listed = s.valid_shares(pending.clone());
         if pending.len() >= want {
-            assert_eq!(listed.len(), want, "parent {parent_h}: round trimmed to the cap");
-            if parent_h >= 4 {
+            assert_eq!(listed.len(), want, "parent {bh}: round trimmed to the cap");
+            if bh >= 4 {
                 saw_new = true;
-            } else if parent_h >= 1 {
+            } else if bh >= 1 {
                 saw_old = true;
             }
         }
@@ -204,9 +204,9 @@ fn a_list_over_the_new_cap_is_refused_after_activation() {
         s.connect_block(&b).expect("honest block connects");
         pending = extra;
     }
-    let parent_h = s.height();
-    let cap = s.params.max_listed(false, parent_h);
-    assert_eq!(cap, 4, "parent {parent_h} >= activation: the new cap");
+    let bh = s.height() + 1;
+    let cap = s.params.max_listed(false, bh);
+    assert_eq!(cap, 4, "parent {bh} >= activation: the new cap");
     // A canonically-ordered list of cap + 1 real records of the tip's round.
     let q = s.tip().header.parent;
     let bits = s.params.lane_bits(&s.state_at(s.height() - 1).unwrap(), 0).unwrap();

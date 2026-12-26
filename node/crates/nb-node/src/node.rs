@@ -580,7 +580,7 @@ impl Node {
     /// `MIN_PEER_BUDGET` (it binds only on regtest, whose `SHARE_RATIO` of 4 would allow 10 attempts per window).
     pub fn peer_budget(&self) -> NonZeroU32 {
         self.pow_budget.unwrap_or_else(|| {
-            let n = self.network.chain.peer_attempt_budget(self.tip_state().stacked, self.tip_state().height);
+            let n = self.network.chain.peer_attempt_budget(self.tip_state().stacked, self.height());
             let n = n.max(crate::budget::MIN_PEER_BUDGET).min(u32::MAX as u64) as u32;
             NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN)
         })
@@ -928,7 +928,7 @@ impl Node {
         let (height, parent, states) = {
             let inner = self.lock_inner();
             self.check_header_cheap(&inner, &block.header, &parent, parent_height, &st_p, now())?;
-            if block.shares.len() > inner.state.params.max_listed(st_p.stacked, st_p.height) {
+            if block.shares.len() > inner.state.params.max_listed(st_p.stacked, parent_height + 1) {
                 return Err(NodeError::BadProof("too many share records".into()));
             }
             if !block.body_ok() {
