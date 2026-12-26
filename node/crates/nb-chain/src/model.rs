@@ -561,7 +561,12 @@ impl ChainParams {
             let ratio = self.share_ratio(st_pp.stacked, height - 1);
             let full = ratio / if slow { SLOW_SHARE_DIV } else { MIN_SHARE_DIV };
             let k = (full as u128 * round_secs.clamp(0, spacing) as u128 / spacing as u128) as usize;
-            if late { k / 2 } else { k }
+            let k = if late { k / 2 } else { k };
+            // A scheduled SHARE_RATIO cut lowers MAX_LISTED at the activation block, while the round just below it
+            // (height - 1) still used the old, higher ratio for `full`. Cap the minimum at what the block may legally
+            // list (`max_listed`, the same bound the share-count check at block_shape uses), so the straddle block
+            // stays minable. Off the straddle this never binds: k_full = R/2 < 2R = MAX_LISTED.
+            k.min(self.max_listed(st_p.stacked, height))
         };
         MinShares { kmin, exempt, slow, late, round_secs }
     }

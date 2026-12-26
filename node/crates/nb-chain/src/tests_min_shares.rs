@@ -297,3 +297,29 @@ fn the_minimum_tracks_a_ratio_activation() {
     assert!(s.height() >= 7);
     assert_eq!(kmin(&s, 600).kmin, 10, "new ratio: full round needs the new R/2 = 10");
 }
+
+#[test]
+fn a_large_share_ratio_cut_caps_the_minimum_at_max_listed_on_the_straddle_block() {
+    // A cut of more than 4x (mainnet: 8,800 -> 1,000) makes the old-ratio minimum exceed the NEW MAX_LISTED at the
+    // activation block: that block lists its parent's round (old ratio) but may list at most 2 * new_ratio records.
+    // The minimum is capped at MAX_LISTED so the straddle block stays minable (otherwise min > max = unminable).
+    let mut p = demo::regtest_params_no_growth(T0);
+    p.share_ratio = [RATIO, RATIO / 2]; // 40 / 20
+    p.min_shares_from = Some(0);
+    p.share_ratio_at = Some((6, [4, 2])); // 10x cut from height 6: new MAX_LISTED = 2 * 4 = 8
+    let mut s = demo::regtest_state(p);
+    s.verify_pow = false;
+
+    // Honest chain to height 5 (one below the activation); below it the old ratio holds and the cap never binds.
+    honest(&mut s, 5, 600, 40);
+    assert_eq!(s.height(), 5);
+    assert_eq!(s.params.max_listed(false, 5), 80, "below the activation MAX_LISTED = 2 * 40");
+
+    // The next block (height 6) is the straddle. Its parent's round used ratio 40 -> uncapped full-round minimum 20,
+    // but MAX_LISTED at height 6 is 2 * 4 = 8. The minimum must be capped at 8, not the unminable 20.
+    assert_eq!(s.height() + 1, 6, "the next block is the activation height");
+    assert_eq!(s.params.max_listed(false, 6), 8, "at the activation MAX_LISTED = 2 * 4");
+    let m = kmin(&s, 600);
+    assert_eq!(m.kmin, 8, "kmin capped at MAX_LISTED (8), not the old-ratio full-round 20");
+    assert!(m.kmin <= s.params.max_listed(false, 6), "the minimum never exceeds what the block may list");
+}
