@@ -824,7 +824,15 @@ mod tests {
             let port = format!(":{}", net.ports().0);
             for s in net.default_seeds() {
                 assert!(is_target(s), "the default seeds are HOST:PORT: {s}");
-                assert!(s.ends_with(&port), "a default seed uses its network's P2P port: {s}");
+                // v1.1.2 uses two TCP relays with assigned ports. Keep the ordinary
+                // network port check for full nodes, other networks and older builds.
+                let host = s.rsplit_once(':').unwrap().0;
+                let expected = match (net, params::PROTOCOL_VERSION, host) {
+                    (Network::Mainnet, 3, "seed1.neuralblockco.fun") => ":32704",
+                    (Network::Mainnet, 3, "seed2.neuralblockco.fun") => ":49343",
+                    _ => port.as_str(),
+                };
+                assert!(s.ends_with(expected), "expected {host}{expected}, got {s}");
             }
         }
         assert!(Network::Testnet.default_seeds().len() >= 2, "the testnet has default seeds");

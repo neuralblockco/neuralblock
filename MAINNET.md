@@ -70,9 +70,38 @@ when its hash matches, and answers `askmodel`.
 
 ## Peers
 
-A node with no `--connect` or `--seed` finds its peers by itself: it dials the DNS seeds `seed1.neuralblockco.fun` and
-`seed2.neuralblockco.fun` (each answers with several reachable nodes), and the public nodes `node.neuralblockco.fun` and
-`node2.neuralblockco.fun`, all on port 7350. `--seed <host>:7350` (repeatable; `NB_SEEDS` with Docker) adds others.
+Check the defaults for the version you run. The [v1.1.2 release](https://github.com/neuralblockco/neuralblock/releases/tag/v1.1.2)
+uses protocol 3 and these mainnet endpoints.
+
+| Role | Default TCP endpoints in v1.1.2 |
+|---|---|
+| Peer discovery | `seed1.neuralblockco.fun:32704`, `seed2.neuralblockco.fun:49343` |
+| Full nodes | `node.neuralblockco.fun:7350`, `node2.neuralblockco.fun:7350` |
+
+Earlier protocol 2 builds used port 7350 for all four hosts. A failed connection to a discovery
+host on 7350 says nothing about its assigned relay port. Two names can resolve to the same machine.
+Check `Network::default_seeds` in `node/crates/nb-node/src/params.rs` for your build.
+
+- **Custom seeds:** `--seed HOST:PORT` (alias `--addnode`) replaces the built-in list. Repeat the flag for
+  each seed you want to keep, including any built-in ones. In Docker, set `NB_SEEDS` to a comma-separated
+  list of `HOST:PORT` entries. The node still tries peers from its address book.
+- **Explicit peers:** `--connect HOST:7350` dials that peer and disables both the built-in seeds and automatic
+  dialing from the address book. Repeat `--connect` to dial multiple peers.
+- **No automatic discovery:** `--no-seeds` disables the built-in seeds and address-book dialing.
+  Explicit `--seed` entries still apply with either `--connect` or `--no-seeds`.
+
+### If sync appears stuck
+
+Use the local JSON-RPC interface to check progress. A working pool connection does not establish that
+the node can reach a peer on port 7350.
+
+1. Check `getpeerinfo` for a peer with `handshake` set to `true`. If none appear, check the selected
+   endpoints and outbound connectivity before changing chain data.
+2. Compare `getinfo.blocks` over time with the heights reported by those peers. A `synctarget` of
+   zero means there is no pending sync point. It does not establish that the node has caught up.
+3. To check for a possible fork, call `getblockhash` at the same height on both nodes, at or below
+   the lower tip. Different hashes show that the nodes disagree at that height. Height alone cannot
+   tell you which branch to follow.
 
 ## Quick start with Docker
 
