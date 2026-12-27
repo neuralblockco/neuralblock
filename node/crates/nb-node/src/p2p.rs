@@ -209,6 +209,12 @@ impl PeerSet {
         self.peers.lock().expect("peer lock").values().any(|e| e.info.address == text)
     }
 
+    /// A pending session occupies a slot but cannot yet serve as a connected seed.
+    pub(crate) fn has_handshake(&self, addr: &SocketAddr) -> bool {
+        let text = addr.to_string();
+        self.peers.lock().expect("peer lock").values().any(|e| e.info.handshake && e.info.address == text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -530,7 +530,7 @@ fn spawn_connector(node: Node, target: String) {
 
 /// Keeps one seed peer dialled: a lost connection is re-dialled, and a dial
 /// that fails (or a connection the peer cap refuses) backs off from 1 s,
-/// doubling to 30 s. The delay resets while the peer is connected. The name is
+/// doubling to 30 s. Only a completed handshake resets the delay. The name is
 /// resolved again at every dial.
 fn spawn_seed_connector(node: Node, target: String) {
     std::thread::spawn(move || {
@@ -542,15 +542,9 @@ fn spawn_seed_connector(node: Node, target: String) {
             if addrs.len() > 1 {
                 node.address_book().learn(&addrs);
             }
-            if addrs.iter().any(|addr| node.is_peer_connected(addr)) {
+            if dial_seed_addresses(&node, &addrs, Duration::from_secs(5)) {
                 delay = Duration::from_secs(1);
                 std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-            if addrs
-                .iter()
-                .any(|addr| node.connect_peer(*addr).is_ok() && wait_registered(&node, addr, Duration::from_secs(5)))
-            {
                 continue;
             }
             std::thread::sleep(delay);
@@ -559,16 +553,36 @@ fn spawn_seed_connector(node: Node, target: String) {
     });
 }
 
-/// Waits up to `timeout` for a dialled address to appear in the peer set.
-fn wait_registered(node: &Node, addr: &std::net::SocketAddr, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if node.is_peer_connected(addr) {
+/// TCP registration alone does not make a usable seed. Give each new session a chance
+/// to handshake, then try the next DNS answer. A slow session can still finish in the
+/// background under the normal P2P timeout. Never redial an already registered socket.
+fn dial_seed_addresses(node: &Node, addrs: &[SocketAddr], timeout: Duration) -> bool {
+    if addrs.iter().any(|addr| node.peers.has_handshake(addr)) {
+        return true;
+    }
+    for addr in addrs {
+        if node.is_peer_connected(addr) || node.connect_peer(*addr).is_err() {
+            continue;
+        }
+        if wait_handshake(node, addr, timeout) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+    }
+    false
+}
+
+fn wait_handshake(node: &Node, addr: &SocketAddr, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut registered = false;
+    loop {
+        if node.peers.has_handshake(addr) {
+            return true;
+        }
+        let connected = node.is_peer_connected(addr);
+        if (registered && !connected) || std::time::Instant::now() >= deadline {
             return false;
         }
+        registered = connected;
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -774,6 +788,28 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_tcp_only_seed_does_not_hide_a_working_alternate() {
+        let dir = std::env::temp_dir().join(format!("nb-seed-fallback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let client = Node::open(NodeConfig::new(crate::regtest(), dir.join("client"))).unwrap();
+        let server = Node::open(NodeConfig::new(crate::regtest(), dir.join("server"))).unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = silent.local_addr().unwrap();
+        let second = server.start_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The first listener completes TCP but never exchanges protocol messages.
+        assert!(!dial_seed_addresses(&client, &[first], Duration::from_millis(750)), "TCP alone is not ready");
+        assert!(client.is_peer_connected(&first), "the pending session should still exist");
+        assert!(dial_seed_addresses(&client, &[first, second.addr], Duration::from_secs(5)));
+        assert!(client.peer_info().iter().any(|p| p.address == second.addr.to_string() && p.handshake));
+        assert_eq!(client.peer_count(), 2, "do not redial the pending session");
+        client.set_network_active(false);
+        server.set_network_active(false);
+        drop(second);
+        drop((client, server));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
