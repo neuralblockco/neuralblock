@@ -240,15 +240,21 @@ impl Node {
     }
 }
 
-/// Writes the state file when the tip is a checkpoint height: a temporary file that is synced, then renamed over the
+/// Writes a checkpoint or an opt-in full-node tip on shutdown. Startup calls this only at checkpoints.
+/// A temporary file is synced, then renamed over the
 /// old one, so a crash leaves either the old file or the new one. A failure is ignored: the next start replays more
 /// blocks.
 pub(crate) fn write_state(dir: &Path, state: &ChainState) {
-    if !state.at_checkpoint() {
+    let snapshot = if state.at_checkpoint() {
+        state.snapshot()
+    } else if state.params.ledger.is_none() && std::env::var("NB_SAVE_TIP_ON_STOP").as_deref() == Ok("1") {
+        state.snapshot_tip()
+    } else {
         return;
-    }
-    if let Ok(snap) = state.snapshot() {
-        write_snapshot_file(dir, &snap, snapshot_order());
+    };
+    match snapshot {
+        Ok(snap) => write_snapshot_file(dir, &snap, snapshot_order()),
+        Err(err) => eprintln!("nb-node: cannot snapshot tip: {err}"),
     }
 }
 
@@ -331,7 +337,9 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// On Unix, a stop asked with SIGTERM or SIGINT ends the process once no block is being connected, after writing the
-/// state file when the tip is a checkpoint height. The handler only sets a flag; a thread reads it, takes the node
+/// state file when the tip is a checkpoint height. Full nodes can opt into saving between checkpoints
+/// with NB_SAVE_TIP_ON_STOP=1. Allow time for a full snapshot write before forcing termination.
+/// The handler only sets a flag; a thread reads it, takes the node
 /// lock, which keeps any later block out, and ends the process. The next start replays the blocks after the last
 /// checkpoint (fewer than 12).
 #[cfg(unix)]

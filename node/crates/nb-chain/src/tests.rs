@@ -625,3 +625,27 @@ fn a_stack_at_height_triggers_the_stack_event_there() {
     assert!(s.tip_state().stacked, "stacked at block 35, so block 36 is mined on the stacked model");
     assert_eq!(s.tip_state().model.profile().tensors().len(), s.params.profiles_stacked[0].tensors().len());
 }
+
+#[test]
+fn shutdown_snapshot_between_checkpoints() {
+    let mut s = state(false);
+    grow_chain(&mut s, 25, 2);
+    assert!(s.snapshot().is_err());
+    let mut bytes = Vec::new();
+    s.snapshot_tip().unwrap().write(&mut bytes).unwrap();
+    assert!(s.snapshot().is_err());
+    let blocks = (0..=25).map(|h| s.block_at(h).clone()).collect();
+    let mut restored = ChainState::read_snapshot(s.params.clone(), blocks, &mut &bytes[..]).unwrap();
+    restored.verify_pow = false;
+    assert_eq!(restored.tip_id(), s.tip_id());
+    assert_eq!(restored.state_at(24).unwrap().model_root, s.state_at(24).unwrap().model_root);
+    for block in grow_chain(&mut s, 2, 2) {
+        restored.connect_block(&block).unwrap();
+    }
+    assert_eq!(restored.tip_state().model_root, s.tip_state().model_root);
+    for _ in 0..4 {
+        restored.disconnect_tip().unwrap();
+        s.disconnect_tip().unwrap();
+    }
+    assert_eq!(restored.tip_state().model_root, s.tip_state().model_root);
+}

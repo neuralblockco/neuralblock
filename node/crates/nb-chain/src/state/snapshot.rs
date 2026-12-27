@@ -539,7 +539,27 @@ impl ChainState {
         if !self.at_checkpoint() || self.checkpoints.back().is_none_or(|(h, _, _)| *h != self.height()) {
             return Err("the tip is not a checkpoint".into());
         }
-        Ok(Snapshot {
+        Ok(self.snapshot_with(self.checkpoints.iter().cloned().collect()))
+    }
+
+    /// Save a full node at a clean stop between checkpoints using the existing snapshot format.
+    /// Keep the in-memory checkpoint schedule unchanged.
+    pub fn snapshot_tip(&self) -> Result<Snapshot, String> {
+        if self.at_checkpoint() {
+            return self.snapshot();
+        }
+        let h = self.height();
+        let parent = self.state_at(h.saturating_sub(1)).ok_or("snapshot: missing parent state")?;
+        let mut checkpoints = self.checkpoints.clone();
+        checkpoints.push_back((h, self.tip_state(), parent));
+        while checkpoints.len() > super::CHECKPOINTS_KEPT {
+            checkpoints.pop_front();
+        }
+        Ok(self.snapshot_with(checkpoints.into_iter().collect()))
+    }
+
+    fn snapshot_with(&self, checkpoints: Vec<(u32, Arc<BlockState>, Arc<BlockState>)>) -> Snapshot {
+        Snapshot {
             chain_id: self.chain_id,
             height: self.height(),
             tip_id: self.tip_id(),
@@ -547,8 +567,8 @@ impl ChainState {
             utxos: self.utxos.map().iter().map(|(o, u)| (*o, u.clone())).collect(),
             totals: [self.unspent_total, self.coinbase_total, self.fees_total],
             undos: self.undos.clone(),
-            checkpoints: self.checkpoints.iter().cloned().collect(),
-        })
+            checkpoints,
+        }
     }
     /// The height a snapshot names, from its first bytes (to choose the blocks to pass to `read_snapshot`).
     pub fn snapshot_height<R: Read>(input: &mut R) -> Option<u32> {
