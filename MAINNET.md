@@ -146,3 +146,14 @@ reward can be spent after 200 blocks. A developer treasury receives 10% of every
 (2,099,663.18 NEU over the chain's life), at the address
 `neu1qu5ezc4f84khjqek55lme6m0hg0krhvm50vax3n9vchg4qj6vjmxsag34cg`. Every payment from it is a proposal approved by the
 community, and everything it receives and spends is public on the explorer.
+
+### Optional catch-up budget for a local relay
+
+Full nodes dialing a trusted local relay can set both `NB_CATCHUP_RELAY` (one exact loopback IP and port)
+and `NB_CATCHUP_ATTEMPTS_PER_SEC` (a positive integer). Leave both unset for the default policy.
+The dedicated per-session bucket holds one second of attempts. It applies to blocks extending the current
+tip when the relay reports a lead of more than five blocks. Inbound peers, other destinations, live shares
+and competing branches keep the normal budget. This controls scheduling only. All checks still run.
+
+Only use a relay you control. A remote source behind the relay can exaggerate its height and consume this
+additional allowance. Choose a rate your hardware can sustain alongside the normal peer budget.
