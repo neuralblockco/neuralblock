@@ -78,3 +78,18 @@ fn a_panicking_session_frees_its_slot() {
     assert!(joined.is_err());
     assert!(set.is_empty(), "the slot was freed while the session unwound");
 }
+
+#[test]
+fn handshake_timeout_is_not_a_keepalive() {
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+        assert!(matches!(session_read(Err(kind.into()), false), Err("timeout")));
+        assert!(matches!(session_read(Err(kind.into()), true), Ok(None)));
+    }
+    let magic = [1, 2, 3, 4];
+    let (mut client, mut server) = pair();
+    assert!(matches!(session_read(read_message(&mut server, magic), false), Err("timeout")));
+    client.write_all(&encode_message(magic, CMD_VERACK, &[]).unwrap()).unwrap();
+    assert_eq!(session_read(read_message(&mut server, magic), false).unwrap().unwrap().command, CMD_VERACK);
+    drop(client);
+    assert!(matches!(session_read(read_message(&mut server, magic), false), Err("peer closed connection")));
+}
