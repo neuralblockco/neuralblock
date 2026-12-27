@@ -13,7 +13,6 @@ use std::fs;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 use nb_chain::Block;
@@ -311,13 +310,35 @@ pub(crate) fn write_snapshot_file(dir: &Path, snap: &nb_chain::state::Snapshot, 
     }
 }
 
+// One background snapshot at most, including jobs waiting on the file lock.
+// The normal synchronous path provides backpressure if storage falls behind.
+static SNAPSHOT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct SnapshotSlot;
+impl SnapshotSlot {
+    fn acquire() -> Option<Self> {
+        SNAPSHOT_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+    }
+}
+impl Drop for SnapshotSlot {
+    fn drop(&mut self) {
+        SNAPSHOT_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[test]
+fn snapshot_slot_is_exclusive_and_reusable() {
+    let first = SnapshotSlot::acquire().unwrap();
+    assert!(SnapshotSlot::acquire().is_none());
+    drop(first);
+    assert!(SnapshotSlot::acquire().is_some());
+}
+
 /// Writes the state file when the block just connected at `height` is a checkpoint and is still the tip (a block that
 /// connected in between moves the next write to the next checkpoint). The snapshot is taken under the node lock, so the
-/// file holds exactly the checkpoint's state, and written on the calling thread after the lock is released (at S6 the
-/// write takes seconds once every 12 blocks).
+/// file holds exactly the checkpoint's state, and written after the lock is released. Only normal catch-up writes may run in the background.
 /// `always` is kept for the callers after a reorganisation; the height rule decides.
 pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
-    let _ = always;
     if height == 0 || !height.is_multiple_of(node.network.chain.checkpoint_every) {
         return;
     }
@@ -331,7 +352,23 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
         (inner.store.dir().to_path_buf(), inner.state.snapshot().map(|s| (s, snapshot_order())))
     };
     if let Ok((snap, order)) = snap {
-        write_snapshot_file(&dir, &snap, order);
+        if !always
+            && std::env::var("NB_BACKGROUND_CHECKPOINT").as_deref() == Ok("1")
+            && node.peers.best_peer_height().saturating_sub(height) > 5
+            && let Some(slot) = SnapshotSlot::acquire()
+        {
+            // Order was assigned under the chain lock. WRITING also serializes
+            // shutdown and reorg saves and drops any superseded snapshot.
+            crate::mem::on_worker(
+                "snapshot",
+                Box::new(move || {
+                    let _slot = slot;
+                    write_snapshot_file(&dir, &snap, order);
+                }),
+            );
+        } else {
+            write_snapshot_file(&dir, &snap, order);
+        }
     }
 }
 
@@ -369,6 +406,11 @@ pub(crate) fn save_on_stop(node: &Node) {
         let anchors: Vec<std::net::SocketAddr> = node.peers.outbound().into_iter().map(|(addr, _)| addr).collect();
         node.address_book().save_anchors(&anchors);
         let inner = node.lock_inner();
+        // A periodic write can still be running even between checkpoint heights.
+        // It owns its data and never needs the chain lock.
+        while SNAPSHOT_BUSY.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         write_state_tip(inner.store.dir(), &inner.state);
         std::process::exit(0);
     });
