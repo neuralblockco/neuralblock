@@ -36,6 +36,11 @@ fn main() {
     }
     // The C code is integer arithmetic only, so the optimisation level cannot change a result; the vectors pin it.
     b.flag_if_supported("-O2");
+    println!("cargo:rerun-if-env-changed=NB_PARALLEL_STEP");
+    if std::env::var("NB_PARALLEL_STEP").is_ok_and(|s| s == "1") {
+        b.flag("-fopenmp").define("NB_PARALLEL_STEP", None);
+        println!("cargo:rustc-link-lib=gomp");
+    }
     b.compile("nb_ref");
 }
 

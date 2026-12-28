@@ -2404,6 +2404,10 @@ void nh_step_groups(nh_state *s, const int64_t *const *G, int k, int n_attempts,
                 continue;
             }
             i64 step = step_size(p, ti, hprime, step_mul);
+#ifdef NB_PARALLEL_STEP
+            // Each entry reads its own momentum and gradient only. Finish each micro-step before the next.
+#pragma omp parallel for schedule(static) num_threads(12) if(n >= 1048576)
+#endif
             for (size_t i = 0; i < n; i++) {
                 i64 gi = g[i]; /* i64 arithmetic throughout (the NeuralHash rules) */
                 i64 M = s->m[ti][i];
@@ -2556,6 +2560,27 @@ int64_t nh_delta_sizes(const nh_state *s, const int64_t *const *G, int k, int rh
     int *touched = xmalloc_raw((size_t)k * sizeof(int));
     for (int ti = 0; ti < p->ntensors; ti++) {
         const size_t n = numel(&p->t[ti]);
+#ifdef NB_PARALLEL_STEP
+        // The first cap trial with one micro-step has no cross-entry ranking.
+        // Use the original independent codec chunks, adding their integer byte counts.
+        if (k == 1 && rho == 128 && n >= 1048576) {
+            const int64_t *g = G[ti];
+            if (!g) continue;
+            int64_t bytes = 0;
+#pragma omp parallel for schedule(static) num_threads(12) reduction(+:bytes)
+            for (size_t c = 0; c < n; c += NH_CHUNK) {
+                int8_t chunk[NH_CHUNK];
+                const size_t m = n - c < NH_CHUNK ? n - c : NH_CHUNK;
+                for (size_t z = 0; z < m; ++z) {
+                    const i64 mi = s->m[ti][c + z];
+                    chunk[z] = (int8_t)sign_(mi + tdiv(g[c + z] - mi, 4));
+                }
+                bytes += (int64_t)nh_code_chunk(chunk, s->u[ti] + c, m, NULL);
+            }
+            if (p->t[ti].lane < 0) trunk += bytes; else lane_size[p->t[ti].lane] += bytes;
+            continue;
+        }
+#endif
         int8_t *u = xmalloc_raw((size_t)k * n);
         tensor_updates(s, G, k, ti, rho, u, touched);
         const int64_t sz = (int64_t)tensor_coded(s, k, ti, u, touched);
@@ -2863,6 +2888,10 @@ static uint8_t (*bind_levels(const nh_bsum *b, int *nlev, int64_t **widths))[32]
     }
     uint8_t(*h)[32] = xmalloc_raw(32 * (size_t)total);
     int64_t *ws = xmalloc_raw(sizeof(int64_t) * L);
+#ifdef NB_PARALLEL_STEP
+    // Independent leaves with disjoint destinations. Join before building the ordered levels.
+#pragma omp parallel for schedule(static) num_threads(12) if(w >= 1024)
+#endif
     for (int64_t c = 0; c < w; c++) bind_leaf(b, c, h[c]);
     int64_t base = 0, x = w;
     for (int l = 0; l < L; l++) {
