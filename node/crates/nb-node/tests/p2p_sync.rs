@@ -162,6 +162,7 @@ fn a_peer_that_reads_nothing_does_not_delay_the_relay_of_a_block() {
     silent.write_all(&encode_message(magic, "version", &version).unwrap()).unwrap();
     silent.write_all(&encode_message(magic, "verack", &[]).unwrap()).unwrap();
     let ask = encode_message(magic, "getheaders", &locator).unwrap();
+    let stop = silent.try_clone().expect("clone silent socket");
     let flood = std::thread::spawn(move || while silent.write_all(&ask).is_ok() {});
     assert!(wait_for(|| a.peer_info().iter().any(|p| p.handshake), 15));
 
@@ -178,7 +179,9 @@ fn a_peer_that_reads_nothing_does_not_delay_the_relay_of_a_block() {
     drop(handle);
     drop(a);
     drop(b);
-    let _ = flood.join();
+    // Wake the blocked writer explicitly instead of waiting for a remote socket timeout.
+    let _ = stop.shutdown(std::net::Shutdown::Both);
+    flood.join().expect("silent peer writer");
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
