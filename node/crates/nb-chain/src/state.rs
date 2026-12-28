@@ -41,6 +41,8 @@ pub enum StatesAt {
 /// parent's state `pp`, and the blocks to replay on it, oldest first, each the child of the one before. The proofs
 /// were checked when the blocks were accepted, so no target is compared; the model updates still run.
 pub struct StateReplay {
+    // Capture the exact chain prefix. Disk reads and genesis expansion happen in run(), outside the node lock.
+    disk: Option<Box<ReplayPrefix>>,
     height: u32,
     p: Arc<BlockState>,
     pp: Arc<BlockState>,
@@ -48,10 +50,12 @@ pub struct StateReplay {
     blocks: Vec<Block>,
 }
 
+type ReplayPrefix = (Option<std::path::PathBuf>, [u8; 32], Vec<Block>);
+
 impl StateReplay {
     /// A replay on the states `p` (of the block at `height`, whose header is `header`) and `pp`, with no block yet.
     pub fn from_states(height: u32, p: Arc<BlockState>, pp: Arc<BlockState>, header: Header) -> StateReplay {
-        StateReplay { height, p, pp, header, blocks: Vec::new() }
+        StateReplay { disk: None, height, p, pp, header, blocks: Vec::new() }
     }
 
     /// Appends blocks to replay after the ones already planned (a side branch above its fork point).
@@ -62,7 +66,23 @@ impl StateReplay {
     /// The states of the last block and of its parent.
     pub fn run(self, params: &ChainParams) -> Result<(Arc<BlockState>, Arc<BlockState>), ProofError> {
         let (mut p, mut pp, mut parent, mut height) = (self.p, self.pp, self.header, self.height);
-        for block in &self.blocks {
+        let mut prefix = Vec::new();
+        if let Some(source) = self.disk {
+            let (dir, chain_id, blocks) = *source;
+            let end = (blocks.len() - 1) as u32;
+            let (base, a, b) = ChainState::load_for_branch(dir.as_deref(), params, &chain_id, &blocks, end)
+                .unwrap_or_else(|| {
+                    let g = Arc::new(params.genesis_state(&blocks[0].header));
+                    (0, g.clone(), g)
+                });
+            height = base;
+            parent = blocks[base as usize].header;
+            p = a;
+            pp = b;
+            prefix = blocks;
+        }
+        let start = if prefix.is_empty() { 0 } else { height as usize + 1 };
+        for block in prefix[start..].iter().chain(&self.blocks) {
             height += 1;
             let (next, _) = params.verify_block(false, block, &parent, height, &p, &pp)?;
             pp = p;
@@ -354,14 +374,20 @@ impl ChainState {
             return Ok(StatesAt::Kept(s, p));
         }
         let found = self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height).cloned();
-        let (h0, p, pp) = match found.or_else(|| self.checkpoint_from_disk(height)) {
-            Some((h, s, sp)) => (h, s, sp),
-            None => {
-                let g = Arc::new(self.params.genesis_state(&self.blocks[0].header));
-                (0, g.clone(), g)
-            }
+        let Some((h0, p, pp)) = found else {
+            // Only handles are retained for the unused starting pair.
+            let st = self.tip_state();
+            return Ok(StatesAt::Replay(StateReplay {
+                disk: Some(Box::new((
+                    self.checkpoint_dir.clone(),
+                    self.chain_id,
+                    self.blocks[..=height as usize].to_vec(),
+                ))),
+                ..StateReplay::from_states(0, st.clone(), st, self.blocks[0].header)
+            }));
         };
         Ok(StatesAt::Replay(StateReplay {
+            disk: None,
             height: h0,
             p,
             pp,
@@ -874,6 +900,17 @@ impl ChainState {
         branch: &[Block],
         verified: &[Option<(Arc<BlockState>, Work)>],
     ) -> Result<Vec<RemovedBlock>, (usize, ChainError)> {
+        self.reorg_prepared(ancestor_height, branch, verified, None)
+    }
+
+    /// As reorg_verified_at, with an optional already verified common ancestor pair from the same chain.
+    pub fn reorg_prepared(
+        &mut self,
+        ancestor_height: u32,
+        branch: &[Block],
+        verified: &[Option<(Arc<BlockState>, Work)>],
+        seed: Option<([u8; 32], Arc<BlockState>, Arc<BlockState>)>,
+    ) -> Result<Vec<RemovedBlock>, (usize, ChainError)> {
         let none = |e: ChainError| (usize::MAX, e);
         if ancestor_height >= self.height() {
             return Err(none(ChainError::BadBody("ancestor is not below the tip")));
@@ -888,6 +925,9 @@ impl ChainState {
         if branch[0].header.parent != self.id_at(ancestor_height) {
             return Err(none(ChainError::ParentMismatch));
         }
+        if seed.as_ref().is_some_and(|(id, _, _)| *id != self.id_at(ancestor_height)) {
+            return Err(none(ChainError::ParentMismatch));
+        }
         let old: Vec<Block> = self.blocks[ancestor_height as usize + 1..].to_vec();
         // The old blocks' kept states and works, to restore them without a check when the branch fails.
         let old_kept: Vec<Option<(Arc<BlockState>, Work)>> = (ancestor_height + 1..=self.height())
@@ -896,6 +936,13 @@ impl ChainState {
         let removed: Vec<RemovedBlock> = (ancestor_height + 1..=self.height()).rev().map(|h| self.id_at(h)).collect();
         while self.height() > ancestor_height {
             self.disconnect_one().map_err(none)?;
+        }
+        if let Some((_, p, pp)) = seed {
+            self.states.clear();
+            if ancestor_height > 0 {
+                self.states.push_back(pp);
+            }
+            self.states.push_back(p);
         }
         for (i, block) in branch.iter().enumerate() {
             if let Err(e) = self.connect_known(block, verified.get(i).cloned().flatten()) {

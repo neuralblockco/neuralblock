@@ -491,7 +491,17 @@ impl ChainState {
     /// The newest checkpoint file at or below `height` that belongs to this chain (its block id is the best chain's
     /// at its height; a ledger node also checks its commitments), or `None`.
     pub(super) fn checkpoint_from_disk(&self, height: u32) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
-        let dir = self.checkpoint_dir.as_ref()?;
+        Self::load_for_branch(self.checkpoint_dir.as_deref(), &self.params, &self.chain_id, &self.blocks, height)
+    }
+
+    pub(super) fn load_for_branch(
+        dir: Option<&std::path::Path>,
+        params: &crate::params::ChainParams,
+        chain_id: &[u8; 32],
+        blocks: &[crate::block::Block],
+        height: u32,
+    ) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
+        let dir = dir?;
         let mut heights: Vec<u32> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
@@ -504,13 +514,11 @@ impl ChainState {
                 continue;
             };
             let mut input = std::io::BufReader::new(f);
-            match read_checkpoint(&mut input, &self.params, &self.chain_id) {
-                Ok((h2, id, mut st, mut sp)) if h2 == h && id == self.id_at(h) => {
-                    st.times = times_at(&self.blocks, h);
-                    sp.times = times_at(&self.blocks, h.saturating_sub(1));
-                    if self.params.ledger.is_some()
-                        && check_ledger_checkpoint(&self.params, &self.blocks, h, &st, &sp).is_err()
-                    {
+            match read_checkpoint(&mut input, params, chain_id) {
+                Ok((h2, id, mut st, mut sp)) if h2 == h && id == blocks[h as usize].id() => {
+                    st.times = times_at(blocks, h);
+                    sp.times = times_at(blocks, h.saturating_sub(1));
+                    if params.ledger.is_some() && check_ledger_checkpoint(params, blocks, h, &st, &sp).is_err() {
                         continue;
                     }
                     return Some((h, Arc::new(st), Arc::new(sp)));

@@ -1065,6 +1065,7 @@ impl Node {
     /// hold it as long as a fetch takes (minutes on a ledger node whose fetches wait for peer sessions that wait for it).
     fn activate(&self, id: [u8; 32]) -> Result<BlockOutcome, NodeError> {
         let mut prepared = false;
+        let mut seed: Option<ReplayedStates> = None;
         loop {
             let inner = self.lock_inner();
             let height = *inner.heights.get(&id).ok_or(NodeError::Orphan)?;
@@ -1085,7 +1086,31 @@ impl Node {
             let missing = branch_to(&inner, id)
                 .is_some_and(|(_, br)| br.iter().any(|b| !inner.side_models.contains_key(&b.id())));
             if !missing {
-                return self.switch_to(inner, id);
+                let fork = fork_height(&inner, &id).ok_or(NodeError::Orphan)?;
+                let fid = inner.state.id_at(fork);
+                if inner.state.state_at(fork).is_some() {
+                    return self.switch_to(inner, id);
+                }
+                if seed.as_ref().is_some_and(|(key, _, _)| *key == fid) {
+                    return self.switch_prepared(inner, id, seed);
+                }
+                let plan = inner.state.states_at_plan(fork).map_err(|_| NodeError::Orphan)?;
+                drop(inner);
+                // Never take the replay mutex under the node lock. Recheck work, fork ID and branch states after replay.
+                let mut last = self.replayed.lock().unwrap_or_else(|e| e.into_inner());
+                if last.as_ref().is_none_or(|(key, _, _)| *key != fid) {
+                    *last = None;
+                    let (p, pp) = match plan {
+                        StatesAt::Kept(p, pp) => (p, pp),
+                        StatesAt::Replay(r) => match r.run(&self.network.chain) {
+                            Ok(pair) => pair,
+                            Err(_) => return Ok(BlockOutcome::Side { height }),
+                        },
+                    };
+                    *last = Some((fid, p, pp));
+                }
+                seed = last.clone();
+                continue;
             }
             drop(inner);
             if prepared {
@@ -1156,7 +1181,15 @@ impl Node {
     /// whose fork is more than `MAX_DEEP_REORG` below the tip stays a side branch (`Side`). When a branch block does not
     /// connect the old chain is restored, the block is marked invalid (unless the check could not be done), and the
     /// error is returned.
-    pub(crate) fn switch_to(&self, mut inner: InnerGuard<'_>, target: [u8; 32]) -> Result<BlockOutcome, NodeError> {
+    pub(crate) fn switch_to(&self, inner: InnerGuard<'_>, target: [u8; 32]) -> Result<BlockOutcome, NodeError> {
+        self.switch_prepared(inner, target, None)
+    }
+    fn switch_prepared(
+        &self,
+        mut inner: InnerGuard<'_>,
+        target: [u8; 32],
+        seed: Option<ReplayedStates>,
+    ) -> Result<BlockOutcome, NodeError> {
         let height = *inner.heights.get(&target).ok_or(NodeError::Orphan)?;
         let Some(fork_height) = fork_height(&inner, &target) else {
             drop(inner);
@@ -1211,7 +1244,7 @@ impl Node {
             }
             r
         } else {
-            inner.state.reorg_verified_at(fork_height, &branch, &verified)
+            inner.state.reorg_prepared(fork_height, &branch, &verified, seed)
         };
         if let Err((at, e)) = result {
             // A branch block that does not connect (its transactions, its body) is invalid for good, as Bitcoin Core

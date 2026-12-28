@@ -625,3 +625,31 @@ fn a_stack_at_height_triggers_the_stack_event_there() {
     assert!(s.tip_state().stacked, "stacked at block 35, so block 36 is mined on the stacked model");
     assert_eq!(s.tip_state().model.profile().tensors().len(), s.params.profiles_stacked[0].tensors().len());
 }
+
+#[test]
+fn prepared_reorg_matches_full_replay_and_rejects_stale_seed() {
+    let mut main = state(false);
+    main.params.checkpoint_every = 2;
+    let common = grow_chain(&mut main, 8, 2);
+    let mut fork = state(false);
+    fork.connect_block(&common[0]).unwrap();
+    let mut branch = Vec::new();
+    let mut verified = Vec::new();
+    for _ in 0..8 {
+        let (b, _) = demo::mine(&fork, 0, vec![], vec![], 601, 0);
+        let before = fork.chain_work();
+        fork.connect_block(&b).unwrap();
+        verified.push(Some((fork.tip_state(), fork.chain_work() - before)));
+        branch.push(b);
+    }
+    let (p, pp) = main.states_at(1).unwrap();
+    let old = main.tip_id();
+    assert!(main.reorg_prepared(1, &branch, &verified, Some((old, p.clone(), pp.clone()))).is_err());
+    assert_eq!(main.tip_id(), old);
+    let key = main.id_at(1);
+    main.reorg_prepared(1, &branch, &verified, Some((key, p, pp))).unwrap();
+    assert_eq!(main.tip_id(), fork.tip_id());
+    assert_eq!(main.tip_state().model_root, fork.tip_state().model_root);
+    assert_eq!(main.chain_work(), fork.chain_work());
+    assert_eq!(main.state_at(8).unwrap().model_root, fork.state_at(8).unwrap().model_root);
+}
