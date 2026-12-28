@@ -70,10 +70,18 @@ when its hash matches, and answers `askmodel`.
 
 ## Peers
 
-By default, the node tries four mainnet seeds on TCP port 7350: `seed1.neuralblockco.fun`,
-`seed2.neuralblockco.fun`, `node.neuralblockco.fun` and `node2.neuralblockco.fun`.
+The v1.1.2 and v1.1.3 mainnet configurations use these TCP endpoints for protocol 3.
 
-- **Custom seeds:** `--seed HOST:7350` (alias `--addnode`) replaces the built-in list. Repeat the flag for
+| Role | Default TCP endpoints |
+|---|---|
+| Peer discovery | `seed1.neuralblockco.fun:32704`, `seed2.neuralblockco.fun:49343` |
+| Full nodes | `node.neuralblockco.fun:7350`, `node2.neuralblockco.fun:7350` |
+
+Earlier protocol 2 builds used port 7350 for all four hosts. A failed connection to a discovery
+host on 7350 says nothing about its assigned relay port. Two names can resolve to the same machine.
+Check `Network::default_seeds` in `node/crates/nb-node/src/params.rs` for your build.
+
+- **Custom seeds:** `--seed HOST:PORT` (alias `--addnode`) replaces the built-in list. Repeat the flag for
   each seed you want to keep, including any built-in ones. In Docker, set `NB_SEEDS` to a comma-separated
   list of `HOST:PORT` entries. The node still tries peers from its address book.
 - **Explicit peers:** `--connect HOST:7350` dials that peer and disables both the built-in seeds and automatic
