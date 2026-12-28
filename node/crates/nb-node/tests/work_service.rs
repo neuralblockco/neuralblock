@@ -378,3 +378,27 @@ fn a_miner_on_an_older_protocol_is_refused_and_a_current_one_is_served() {
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tip_only_skips_a_superseded_local_job() {
+    let dir = temp_dir("tip-only-submit");
+    let node = open(&dir);
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+    let mut miner = TcpStream::connect(work.addr).expect("miner dials the work service");
+    miner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = Vec::new();
+    let first = read_job(&mut miner, &mut buf);
+
+    let extra = vec![0xAB; first.extranonce_size as usize];
+    assert_eq!(node.submit_current_work(u64::MAX, &extra, first.time_start, 7), Err(4));
+    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 7), Ok(1));
+    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 8), Err(3));
+    assert_eq!(node.height(), 1);
+    drop(miner);
+    drop(work);
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+}
