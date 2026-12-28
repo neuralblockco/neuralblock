@@ -107,17 +107,19 @@ pub const KEY_PREFIX: &str = legacy::KEY_PREFIX;
 /// Writes `bytes` to `tmp` (mode 0600 on Unix), syncs it, renames it over `path` and syncs the directory.
 fn replace_file(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let mut suffix = [0u8; 16];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp = tmp.with_extension(format!("tmp-{}", hex(&suffix)));
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(tmp)?;
-    // A leftover temporary file keeps its mode on open: set it again.
-    #[cfg(unix)]
-    file.set_permissions(<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600))?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    file.sync_all()?;
+    let mut file = options.open(&tmp)?;
+    let result = std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all());
     drop(file);
-    fs::rename(tmp, path)?;
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -433,10 +435,7 @@ impl Wallet {
         let mut tmp_name = name.to_os_string();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
-        if let Err(e) = replace_file(&path, &tmp, text.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        replace_file(&path, &tmp, text.as_bytes())?;
         self.format = Format::V1;
         Ok(())
     }

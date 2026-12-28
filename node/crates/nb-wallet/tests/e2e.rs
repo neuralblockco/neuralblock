@@ -225,7 +225,7 @@ fn an_encrypted_key_file_needs_its_password() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-// The phrase: `new` prints 24 words, `restore` from them on another file gives the same first address and 20 + 20
+// The phrase: `new` saves 24 words, `restore` from them on another file gives the same first address and 20 + 20
 // keys, `new-address` derives the next one, and `upgrade` turns a plain key-line file into v1 with a backup.
 #[test]
 fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
@@ -242,8 +242,22 @@ fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
         assert!(out.status.success(), "{command:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    let created = run("a.neuwallet", &["new"], &[]);
-    let phrase = created.lines().find_map(|l| l.strip_prefix("recovery phrase ")).expect("the words").to_string();
+    #[cfg(unix)]
+    let phrase = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("words");
+        let created = run("a.neuwallet", &["new", "--phrase-file", file.to_str().unwrap()], &[]);
+        let phrase = std::fs::read_to_string(&file).unwrap().trim().to_string();
+        assert!(!created.contains(&phrase));
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        phrase
+    };
+    #[cfg(not(unix))]
+    let phrase = {
+        let phrase = nb_keystore::phrase_from_entropy(&[9; 32]);
+        run("a.neuwallet", &["restore"], &[("NB_WALLET_PHRASE", phrase.as_str())]);
+        phrase.to_string()
+    };
     assert_eq!(phrase.split(' ').count(), 24);
     let first = run("a.neuwallet", &["address"], &[]);
     assert!(first.starts_with("rneu1q"));
@@ -252,7 +266,7 @@ fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
     assert_eq!(run("b.neuwallet", &["list"], &[]).lines().count(), 40);
     let next = run("a.neuwallet", &["new-address"], &[]);
     let list = run("a.neuwallet", &["list"], &[]);
-    assert_eq!(list.lines().nth(1).map(|a| format!("address {a}\n")), Some(next.clone()));
+    assert_eq!(list.lines().nth(if cfg!(unix) { 1 } else { 20 }).map(|a| format!("address {a}\n")), Some(next.clone()));
     let rotate = |old: &str, new: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_nb-wallet"))
             .args(["--regtest", "--wallet", dir.join("a.neuwallet").to_str().unwrap(), "change-password"])
@@ -269,7 +283,7 @@ fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
     assert!(!rotate("pw words", ""));
     assert!(std::fs::read(&path).unwrap() == original);
     assert!(rotate("pw words", "next"));
-    assert!(Wallet::load_with_password(&path, "pw words").is_err());
+    assert!(!rotate("pw words", "again"));
     assert_eq!(run("a.neuwallet", &["list"], &[("NB_WALLET_PASSWORD", "next")]), list);
     // A passphrase gives another wallet.
     run(
@@ -302,7 +316,16 @@ fn the_command_line_encrypts_a_new_wallet() {
             .output()
             .expect("nb-wallet runs")
     };
-    assert!(run("secret words", "new").status.success());
+    let blocked = run("secret words", "new");
+    assert!(!blocked.status.success() && !path.exists());
+    assert!(blocked.stdout.is_empty());
+    let created = std::process::Command::new(env!("CARGO_BIN_EXE_nb-wallet"))
+        .args(["--wallet", path.to_str().unwrap(), "restore"])
+        .env("NB_WALLET_PASSWORD", "secret words")
+        .env("NB_WALLET_PHRASE", nb_keystore::phrase_from_entropy(&[7; 32]).as_str())
+        .output()
+        .unwrap();
+    assert!(created.status.success());
     assert!(Wallet::is_encrypted(&path).unwrap());
     let lock = run("secret words", "lock");
     assert!(lock.status.success());
@@ -468,4 +491,34 @@ fn scan_retries_a_same_height_reorg() {
     assert_eq!(scan.utxos.len(), 1);
     assert_eq!(scan.utxos[0].amount, 3);
     server.join().unwrap();
+}
+
+#[test]
+fn import_uses_a_pipe_and_never_echoes_the_key() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = temp_dir("import-pipe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("imported.neuwallet");
+    let cmd = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nb-wallet"));
+        c.arg("--wallet").arg(&file).arg("import").env("NB_WALLET_PASSWORD", "test only");
+        c
+    };
+    let rejected = cmd().arg("placeholder").output().unwrap();
+    assert!(!rejected.status.success() && !file.exists());
+    let key = key_line(&MlDsa65Key::from_seed([42; 32]));
+    let mut child =
+        cmd().arg("--stdin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(key.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    for output in [out.stdout, out.stderr] {
+        assert!(!String::from_utf8_lossy(&output).contains(key.trim().trim_start_matches("mldsa65:")));
+    }
+    assert_eq!(
+        Wallet::load_with_password(&file, "test only").unwrap().keys[0].lock_data,
+        lock_of(&MlDsa65Key::from_seed([42; 32]))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

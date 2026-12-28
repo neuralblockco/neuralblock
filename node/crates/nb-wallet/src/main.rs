@@ -30,10 +30,10 @@ fn usage() -> String {
     "usage: nb-wallet [--testnet | --regtest] [--wallet FILE] [--rpc URL] [--rpc-cookie FILE] COMMAND\n\
      \n\
      commands:\n\
-       new [--passphrase]  create a wallet from a new 24-word recovery phrase (shown once), encrypted with a\n\
+       new [--passphrase] [--phrase-file FILE]  create a wallet from a new 24-word recovery phrase (shown once), encrypted with a\n\
                            password; --passphrase adds a passphrase to the phrase\n\
        restore [--passphrase]  rebuild a wallet from its 24 words (20 receive and 20 change keys)\n\
-       import SECRET       add a key (mldsa65:<64 hex>, or the 64 hex alone) to the wallet\n\
+       import [--stdin]    read a private key from a hidden prompt or a private pipe\n\
        new-address         derive the next receive address of a phrase wallet\n\
        upgrade             rewrite an older wallet file (key lines, nb-wallet-encrypted, web or treasury vault)\n\
                            as .neuwallet v1, keeping an encrypted backup\n\
@@ -129,18 +129,38 @@ fn passphrase(flag: bool) -> Result<Zeroizing<String>, String> {
     new_secret("NB_WALLET_PASSPHRASE", "passphrase", false)
 }
 
-/// Whether a person is at the terminal (no password from the environment, standard input a terminal).
-fn interactive() -> bool {
-    std::io::stdin().is_terminal() && std::env::var_os(PASSWORD_ENV).is_none()
-}
-
-/// Shows the new phrase once and, at a terminal, asks for three of its words back before anything is written.
-fn show_phrase(phrase: &str) -> Result<(), String> {
-    let words: Vec<&str> = phrase.split(' ').collect();
-    if !interactive() {
-        println!("recovery phrase {phrase}");
-        return Ok(());
+/// Automated creation never writes recovery material to stdout. Refuse to
+/// overwrite a file and require a platform with owner-only creation modes.
+fn show_phrase(phrase: &str, destination: Option<&Path>, network: Network) -> Result<(), String> {
+    if let Some(path) = destination {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("phrase file: {e}"))?;
+            writeln!(file, "{phrase}").and_then(|_| file.sync_all()).map_err(|e| format!("phrase file: {e}"))?;
+            eprintln!("Plaintext recovery file created. Move it to secure offline storage.");
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err("use an interactive terminal for wallet creation on this platform".into());
+        }
     }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || std::env::var_os(PASSWORD_ENV).is_some() {
+        if network == Network::Regtest {
+            eprintln!("Disposable regtest wallet created without exporting recovery words.");
+            return Ok(());
+        }
+        return Err("use a private terminal without NB_WALLET_PASSWORD or specify --phrase-file FILE on Unix".into());
+    }
+    let words: Vec<&str> = phrase.split(' ').collect();
     println!("Your recovery phrase. Write the 24 words down, in order, and keep them offline:");
     for (i, row) in words.chunks(4).enumerate() {
         let cells: Vec<String> = row.iter().enumerate().map(|(k, w)| format!("{:>2}. {w:<9}", 4 * i + k + 1)).collect();
@@ -285,8 +305,21 @@ fn run(args: &[String]) -> Result<(), String> {
         "new" | "restore" => {
             let restore = command == "restore";
             let options = &args[(i + 1).min(args.len())..];
-            if let Some(other) = options.iter().find(|a| *a != "--passphrase") {
-                return Err(format!("unknown option {other}"));
+            let mut with_passphrase = false;
+            let mut destination = None;
+            let mut flags = options.iter();
+            while let Some(option) = flags.next() {
+                match option.as_str() {
+                    "--passphrase" if !with_passphrase => with_passphrase = true,
+                    "--phrase-file" if !restore && destination.is_none() => {
+                        let file = Path::new(flags.next().ok_or("--phrase-file requires a new file")?);
+                        if file == wallet_path {
+                            return Err("use separate wallet and phrase paths".into());
+                        }
+                        destination = Some(file);
+                    }
+                    _ => return Err("invalid or duplicate wallet creation option".into()),
+                }
             }
             if std::fs::metadata(&wallet_path).map(|m| m.len()).unwrap_or(0) > 0 {
                 return Err(format!("{} already exists", wallet_path.display()));
@@ -303,10 +336,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 OsRng.fill_bytes(&mut entropy[..]);
                 nb_keystore::phrase_from_entropy(&entropy)
             };
-            let passphrase = passphrase(!options.is_empty())?;
+            let passphrase = passphrase(with_passphrase)?;
             let password = new_password()?;
             if !restore {
-                show_phrase(&phrase)?;
+                show_phrase(&phrase, destination, network)?;
             }
             let wallet = Wallet::create_from_phrase(&wallet_path, &phrase, &passphrase, &password, restore)
                 .map_err(|e| e.to_string())?;
@@ -359,12 +392,25 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "import" => {
-            let secret = args.get(i + 1).ok_or("import needs a key: mldsa65:<64 hex>")?;
-            let line = Zeroizing::new(if secret.starts_with(nb_wallet::wallet::KEY_PREFIX) {
-                secret.clone()
-            } else {
-                format!("{}{secret}", nb_wallet::wallet::KEY_PREFIX)
-            });
+            let secret = match &args[i + 1..] {
+                [] => Zeroizing::new(rpassword::prompt_password("private key: ").map_err(|e| e.to_string())?),
+                [flag] if flag == "--stdin" && !std::io::stdin().is_terminal() => {
+                    let mut line = Zeroizing::new(String::new());
+                    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                    line
+                }
+                _ => {
+                    return Err(
+                        "import takes no secret arguments. Use the hidden prompt or --stdin with a private pipe".into(),
+                    );
+                }
+            };
+            let raw = secret.trim();
+            let line = Zeroizing::new(format!(
+                "{}{}",
+                nb_wallet::wallet::KEY_PREFIX,
+                raw.strip_prefix(nb_wallet::wallet::KEY_PREFIX).unwrap_or(raw)
+            ));
             let key = WalletKey::from_text(&line).map_err(|e| e.to_string())?;
             let address = key.address.clone();
             let mut wallet = if wallet_path.exists() {
