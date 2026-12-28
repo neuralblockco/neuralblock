@@ -741,7 +741,13 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                                     continue;
                                 }
                             };
-                            match node.accept_submit(sub.id, &sub.extranonce, sub.time, sub.nonce) {
+                            // Optional local policy. Keep the normal sibling handling by default.
+                            let result = if std::env::var("NB_LOCAL_TIP_ONLY").as_deref() == Ok("1") {
+                                node.submit_current_work(sub.id, &sub.extranonce, sub.time, sub.nonce)
+                            } else {
+                                node.accept_submit(sub.id, &sub.extranonce, sub.time, sub.nonce)
+                            };
+                            match result {
                                 Ok(height) => {
                                     let tip = hex(&node.tip_id());
                                     let seconds = live.block_seen();

@@ -188,6 +188,7 @@ pub struct Node {
     pub(crate) miners: Arc<MinerSet>,
     /// Unix time of the last job push; held while a push runs, so pushes reach the miners in the order they were made.
     pub(crate) job_push: Arc<Mutex<u64>>,
+    work_submit: Arc<Mutex<()>>,
     pub(crate) network: NetworkParams,
     pub(crate) verify_pow: bool,
     /// `--pow-budget`: attempts per window for one peer session; `None` follows the model's shape
@@ -534,6 +535,7 @@ impl Node {
             peers,
             miners,
             job_push: Arc::new(Mutex::new(now)),
+            work_submit: Arc::default(),
             network: config.network,
             verify_pow: config.verify_pow,
             pow_budget: None,
@@ -1648,6 +1650,18 @@ impl Node {
         if due {
             self.push_job_to_miners();
         }
+    }
+
+    /// Give the first local solution a chance to finish before validating a competing
+    /// submission. If that solution failed, the waiting miner can still win.
+    pub fn submit_current_work(&self, id: u64, extranonce: &[u8], time: u64, nonce: u64) -> Result<u32, u8> {
+        let _turn = self.work_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let (parent, _, _) = self.job_summary(id).ok_or(4u8)?;
+        if parent != self.tip_id() {
+            trace_work("work service skipped a superseded local submission");
+            return Err(3);
+        }
+        self.accept_submit(id, extranonce, time, nonce)
     }
 
     /// Rebuilds a block from a work submission and accepts it. The error is a
