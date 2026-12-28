@@ -124,6 +124,7 @@ fn the_seeder_learns_the_network_and_answers_with_the_pinned_node_first() {
         threads: 4,
         allow_local: true,
         refresh: Duration::from_millis(200),
+        relay_listen: None,
     });
     let dns_addr: SocketAddr = seeder.start().expect("seeder");
     assert!(wait_for(|| seeder.counts().1 >= 3, 60), "the seeder did not find the three nodes: {:?}", seeder.counts());
