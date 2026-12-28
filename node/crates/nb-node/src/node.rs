@@ -1050,9 +1050,10 @@ impl Node {
             drop(inner);
             trace_rss(&format!("connected {} at height {h}", short(&id)));
             self.spawn_publish(tip_state, h);
+            // The verified tip is committed. Notify peers before preparing local jobs.
+            self.announce(InvKind::Block, &[id], None);
             self.push_job_to_miners();
             trace_rss("jobs pushed after the block");
-            self.announce(InvKind::Block, &[id], None);
             crate::startup::save_state(self, h, false);
             return Ok(BlockOutcome::Connected { height: h });
         }
@@ -1315,9 +1316,10 @@ impl Node {
         // miner that lost one says `MSG_NEED`. Forgetting them sent the whole model again after every sibling
         // (288 MB per job at P6).
         self.miners.broadcast(&nb_work::frame(nb_work::MSG_STOP, &[]));
+        // The verified tip is committed. Notify peers before preparing local jobs.
+        self.announce(InvKind::Block, &[tip], None);
         self.push_job_to_miners();
         trace_rss("jobs pushed after the reorganisation");
-        self.announce(InvKind::Block, &[tip], None);
         crate::startup::save_state(self, new_height, true);
         Ok(BlockOutcome::Reorged { height: new_height, disconnected, connected })
     }
