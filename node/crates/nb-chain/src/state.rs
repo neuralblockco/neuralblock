@@ -42,13 +42,15 @@ pub enum StatesAt {
 /// were checked when the blocks were accepted, so no target is compared; the model updates still run.
 pub struct StateReplay {
     // Capture the exact chain prefix. Disk reads and genesis expansion happen in run(), outside the node lock.
-    disk: Option<(Option<std::path::PathBuf>, [u8; 32], Vec<Block>)>,
+    disk: Option<Box<ReplayPrefix>>,
     height: u32,
     p: Arc<BlockState>,
     pp: Arc<BlockState>,
     header: Header,
     blocks: Vec<Block>,
 }
+
+type ReplayPrefix = (Option<std::path::PathBuf>, [u8; 32], Vec<Block>);
 
 impl StateReplay {
     /// A replay on the states `p` (of the block at `height`, whose header is `header`) and `pp`, with no block yet.
@@ -65,7 +67,8 @@ impl StateReplay {
     pub fn run(self, params: &ChainParams) -> Result<(Arc<BlockState>, Arc<BlockState>), ProofError> {
         let (mut p, mut pp, mut parent, mut height) = (self.p, self.pp, self.header, self.height);
         let mut prefix = Vec::new();
-        if let Some((dir, chain_id, blocks)) = self.disk {
+        if let Some(source) = self.disk {
+            let (dir, chain_id, blocks) = *source;
             let end = (blocks.len() - 1) as u32;
             let (base, a, b) = ChainState::load_for_branch(dir.as_deref(), params, &chain_id, &blocks, end)
                 .unwrap_or_else(|| {
@@ -375,7 +378,11 @@ impl ChainState {
             // Only handles are retained for the unused starting pair.
             let st = self.tip_state();
             return Ok(StatesAt::Replay(StateReplay {
-                disk: Some((self.checkpoint_dir.clone(), self.chain_id, self.blocks[..=height as usize].to_vec())),
+                disk: Some(Box::new((
+                    self.checkpoint_dir.clone(),
+                    self.chain_id,
+                    self.blocks[..=height as usize].to_vec(),
+                ))),
                 ..StateReplay::from_states(0, st.clone(), st, self.blocks[0].header)
             }));
         };
