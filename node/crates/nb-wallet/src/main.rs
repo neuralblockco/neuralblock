@@ -36,7 +36,8 @@ fn usage() -> String {
        import SECRET       add a key (mldsa65:<64 hex>, or the 64 hex alone) to the wallet\n\
        new-address         derive the next receive address of a phrase wallet\n\
        upgrade             rewrite an older wallet file (key lines, nb-wallet-encrypted, web or treasury vault)\n\
-                           as .neuwallet v1, keeping a backup copy of the old file\n\
+                           as .neuwallet v1, keeping an encrypted backup\n\
+       change-password     re-encrypt an existing v1 wallet with a new password\n\
        encrypt             write a plain key-line file as an encrypted .neuwallet file\n\
        list                print the addresses\n\
        address             print the first address\n\
@@ -86,10 +87,10 @@ fn open(path: &Path) -> Result<Wallet, String> {
     if !Wallet::is_encrypted(path).map_err(|e| e.to_string())? {
         return Wallet::load(path).map_err(|e| e.to_string());
     }
-    let password = match std::env::var(PASSWORD_ENV) {
+    let password = Zeroizing::new(match std::env::var(PASSWORD_ENV) {
         Ok(p) => p,
         Err(_) => rpassword::prompt_password("wallet password: ").map_err(|e| format!("password: {e}"))?,
-    };
+    });
     Wallet::load_with_password(path, &password).map_err(|e| e.to_string())
 }
 
@@ -315,6 +316,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 let data = wallet.data();
                 println!("keys    {} receive and {} change keys derived", data.next_receive, data.next_change);
             }
+            Ok(())
+        }
+        "change-password" => {
+            if args.len() != i + 1 {
+                return Err("change-password takes no arguments".into());
+            }
+            if Wallet::format_of(&wallet_path).map_err(|e| e.to_string())? != Format::V1 {
+                return Err("upgrade the wallet to v1 first".into());
+            }
+            let mut wallet = open(&wallet_path)?;
+            let next = new_secret("NB_WALLET_NEW_PASSWORD", "wallet password", false)?;
+            wallet.encrypt(&next).map_err(|e| e.to_string())?;
+            println!("Password changed. Update any saved password separately. Existing backups are unchanged.");
             Ok(())
         }
         "encrypt" | "upgrade" => {

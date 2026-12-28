@@ -218,10 +218,9 @@ fn an_encrypted_key_file_needs_its_password() {
     assert!(matches!(wallet.save(), Err(nb_wallet::WalletError::NeedsPassword)));
     wallet.encrypt("pw three").unwrap();
     assert!(Wallet::is_encrypted(&plain).unwrap());
-    assert_eq!(
-        std::fs::read_to_string(dir.join("plain.txt.v0-backup")).unwrap(),
-        key_line(&MlDsa65Key::from_seed([31u8; 32]))
-    );
+    let backup = dir.join("plain.txt.v0-backup");
+    assert!(Wallet::is_encrypted(&backup).unwrap());
+    assert_eq!(Wallet::load_with_password(&backup, "pw three").unwrap().keys[0].lock_data, wallet.keys[0].lock_data);
     assert_eq!(Wallet::load_with_password(&plain, "pw three").unwrap().keys[0].lock_data, wallet.keys[0].lock_data);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -254,6 +253,24 @@ fn the_command_line_restores_from_the_phrase_and_upgrades_old_files() {
     let next = run("a.neuwallet", &["new-address"], &[]);
     let list = run("a.neuwallet", &["list"], &[]);
     assert_eq!(list.lines().nth(1).map(|a| format!("address {a}\n")), Some(next.clone()));
+    let rotate = |old: &str, new: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nb-wallet"))
+            .args(["--regtest", "--wallet", dir.join("a.neuwallet").to_str().unwrap(), "change-password"])
+            .env("NB_WALLET_PASSWORD", old)
+            .env("NB_WALLET_NEW_PASSWORD", new)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let path = dir.join("a.neuwallet");
+    let original = std::fs::read(&path).unwrap();
+    assert!(!rotate("incorrect", "next"));
+    assert!(!rotate("pw words", ""));
+    assert!(std::fs::read(&path).unwrap() == original);
+    assert!(rotate("pw words", "next"));
+    assert!(Wallet::load_with_password(&path, "pw words").is_err());
+    assert_eq!(run("a.neuwallet", &["list"], &[("NB_WALLET_PASSWORD", "next")]), list);
     // A passphrase gives another wallet.
     run(
         "c.neuwallet",
