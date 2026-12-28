@@ -23,9 +23,12 @@ fn rpc(text: impl Into<String>) -> WalletError {
     WalletError::Rpc(text.into())
 }
 
-fn tip(client: &RpcClient) -> Result<u32, WalletError> {
-    let count = client.block_count().map_err(WalletError::Rpc)?;
-    u32::try_from(count).map_err(|_| rpc("bad block count"))
+/// Read both fields in one RPC. Two branches can have the same height.
+pub(crate) fn tip(client: &RpcClient) -> Result<(u32, [u8; 32]), WalletError> {
+    let info = client.call("getinfo", vec![]).map_err(WalletError::Rpc)?;
+    let height = number(&info, "blocks")?;
+    let hash = field(&info, "bestblockhash")?.as_str().and_then(hex32).ok_or_else(|| rpc("bad tip hash"))?;
+    Ok((height, hash))
 }
 
 fn field<'a>(entry: &'a Value, name: &str) -> Result<&'a Value, WalletError> {
@@ -88,17 +91,17 @@ fn outputs_of(
 /// The unspent outputs of the wallet keys from `getutxos`. The pages are separate calls, so the set is read
 /// again when the tip moved meanwhile.
 fn from_utxo_set(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletError> {
-    let mut tip_height = tip(client)?;
+    let mut before = tip(client)?;
     for _ in 0..ATTEMPTS {
         let mut utxos = BTreeMap::new();
         for key in &wallet.keys {
             outputs_of(client, LOCK_MLDSA65, key.lock_data, &mut utxos)?;
         }
         let after = tip(client)?;
-        if after == tip_height {
-            return Ok(Scan { utxos: utxos.into_values().collect(), tip_height });
+        if after == before {
+            return Ok(Scan { utxos: utxos.into_values().collect(), tip_height: before.0 });
         }
-        tip_height = after;
+        before = after;
     }
     Err(rpc("the chain moved during every read of the outputs: try again"))
 }
@@ -106,15 +109,15 @@ fn from_utxo_set(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletErro
 /// The wallet's unspent outputs on the best chain, in outpoint order. Blocks only: the mempool is not read.
 /// The unspent outputs of one lock (a multisig, for example) from `getutxos`, read again when the tip moved meanwhile.
 pub fn scan_lock(client: &RpcClient, lock: nb_chain::tx::Lock) -> Result<Scan, WalletError> {
-    let mut tip_height = tip(client)?;
+    let mut before = tip(client)?;
     for _ in 0..ATTEMPTS {
         let mut utxos = BTreeMap::new();
         outputs_of(client, lock.lock_type, lock.lock_data, &mut utxos)?;
         let after = tip(client)?;
-        if after == tip_height {
-            return Ok(Scan { utxos: utxos.into_values().collect(), tip_height });
+        if after == before {
+            return Ok(Scan { utxos: utxos.into_values().collect(), tip_height: before.0 });
         }
-        tip_height = after;
+        before = after;
     }
     Err(rpc("the tip kept moving while the outputs were read"))
 }

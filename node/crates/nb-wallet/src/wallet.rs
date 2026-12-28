@@ -512,8 +512,8 @@ fn block_hash(value: &nb_json::Value) -> Result<[u8; 32], WalletError> {
 /// calls are not atomic: a reorganisation during the scan can mix blocks of
 /// two chains, and the node may then refuse a payment built from the result.
 pub fn replay(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletError> {
-    let tip_value = client.call("getblockcount", vec![]).map_err(WalletError::Rpc)?;
-    let tip_height = tip_value.as_u64().ok_or_else(|| WalletError::Rpc("bad block count".into()))? as u32;
+    let before = crate::utxos::tip(client)?;
+    let tip_height = before.0;
     let mut utxos: BTreeMap<OutPoint, OwnedUtxo> = BTreeMap::new();
     // Blocks are applied in height order, so a spend removes the output an
     // earlier block (or an earlier transaction of the same block) created.
@@ -548,6 +548,9 @@ pub fn replay(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletError> 
                 }
             }
         }
+    }
+    if crate::utxos::tip(client)? != before {
+        return Err(WalletError::Rpc("chain changed during replay; retry the scan".into()));
     }
     Ok(Scan { utxos: utxos.into_values().collect(), tip_height })
 }

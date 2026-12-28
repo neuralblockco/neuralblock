@@ -414,3 +414,41 @@ fn the_command_line_follows_the_network_flag() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&node_dir);
 }
+
+// Both samples report the same height. Discard the first scan and retry on the new tip.
+#[test]
+fn scan_retries_a_same_height_reorg() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = RpcClient::new(listener.local_addr().unwrap().to_string()).unwrap();
+    let server = std::thread::spawn(move || {
+        for (index, tip) in [Some(1), None, Some(2), None, Some(2)].into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0; 2048];
+            while !req.ends_with(b"}") {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8(req).unwrap();
+            let result = if let Some(id) = tip {
+                assert!(req.contains("getinfo"));
+                format!(r#"{{"blocks":12,"bestblockhash":"{id:064x}"}}"#)
+            } else {
+                assert!(req.contains("getutxos"));
+                format!(
+                    r#"[{{"txid":"{index:064x}","index":0,"amount":{index},"locktype":3,"height":1,"coinbase":false}}]"#
+                )
+            };
+            let body = format!(r#"{{"result":{result},"error":null}}"#);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let scan = nb_wallet::scan_lock(&client, [0u8; 32].into()).unwrap();
+    assert_eq!(scan.tip_height, 12);
+    assert_eq!(scan.utxos.len(), 1);
+    assert_eq!(scan.utxos[0].amount, 3);
+    server.join().unwrap();
+}
