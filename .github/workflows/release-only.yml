@@ -5,6 +5,11 @@ name: release-only
 # and never waits on the Linux build or any test stage.
 on:
   workflow_dispatch:
+    inputs:
+      parallel_step:
+        description: "Also build a Linux nb-node with NB_PARALLEL_STEP (OpenMP C reference) for CPU nodes like the ledger"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,4 +61,31 @@ jobs:
         with:
           name: nb-linux-x86_64
           path: dist/linux-x86_64/
+          retention-days: 14
+
+  # Opt-in: nb-node built with the OpenMP C reference (NB_PARALLEL_STEP) for CPU nodes (the ledger). The
+  # parallel paths are validated bit-for-bit against the pinned vectors by ci.yml's `parallel` job.
+  linux-openmp:
+    name: Linux nb-node with OpenMP (NB_PARALLEL_STEP) for CPU nodes
+    if: ${{ inputs.parallel_step }}
+    runs-on: ubuntu-22.04
+    env:
+      NB_PARALLEL_STEP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: OpenMP runtime
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgomp1
+      - name: nb-node (OpenMP C reference)
+        run: |
+          NB_PARALLEL_STEP=1 NB_CARGO_ARGS="--bin nb-node" bash scripts/release-build.sh
+          mkdir -p dist/linux-openmp && cp node/target/release/nb-node dist/linux-openmp/
+          ldd dist/linux-openmp/nb-node | grep -i gomp || echo "note: gomp not dynamically linked (static or inlined)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-node-linux-x86_64-openmp
+          path: dist/linux-openmp/
           retention-days: 14
