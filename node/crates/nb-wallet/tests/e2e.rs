@@ -522,3 +522,38 @@ fn import_uses_a_pipe_and_never_echoes_the_key() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn noninteractive_send_requires_explicit_approval() {
+    let dir = temp_dir("confirm");
+    let node = open(&dir, network(demo::TREASURY_LOCK));
+    let sk = MlDsa65Key::from_seed([28u8; 32]);
+    mine_chain(&node, COINBASE_MATURITY + 1, Some(lock_of(&sk)));
+    let rpc = node.start_rpc("127.0.0.1:0".parse().unwrap()).unwrap();
+    let path = dir.join("test-wallet.txt");
+    std::fs::write(&path, key_line(&sk)).unwrap();
+    let recipient = nb_wallet::address::encode_address("rneu", [0x42; 32]);
+    let send = |approve: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nb-wallet"));
+        cmd.arg("--regtest").arg("--wallet").arg(&path).arg("--rpc").arg(rpc.addr.to_string()).arg("send");
+        if approve {
+            cmd.arg("--yes");
+        }
+        cmd.arg(&recipient).arg("1").output().unwrap()
+    };
+    let rejected = send(false);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("confirmation requires"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    let preview = String::from_utf8(rejected.stdout).unwrap();
+    assert!(preview.contains(&recipient) && preview.contains("change") && preview.contains("fee"));
+    let approved = send(true);
+    assert!(approved.status.success(), "{}", String::from_utf8_lossy(&approved.stderr));
+    assert!(String::from_utf8_lossy(&approved.stdout).contains("txid"));
+    drop(rpc);
+    drop(node);
+    std::fs::remove_dir_all(dir).unwrap();
+}

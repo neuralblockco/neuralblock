@@ -45,7 +45,7 @@ fn usage() -> String {
        lock-of ADDRESS     print the lock data of a neu1q address, for nb-node --miner-lock\n\
        public-key          print the ML-DSA-65 public key of the first key (hex), for a multisig\n\
        balance             scan the node and print the balance\n\
-       send ADDRESS AMOUNT send coins to a neu1q or neu1p address; more ADDRESS AMOUNT pairs pay\n\
+       send [--yes] ADDRESS AMOUNT send coins to a neu1q or neu1p address; more ADDRESS AMOUNT pairs pay\n\
                            several addresses with one transaction\n\
      \n\
      post-quantum multisig (m of up to 100 keys, m <= 16; address neu1p):\n\
@@ -54,8 +54,8 @@ fn usage() -> String {
        multisig-address DESCRIPTOR                      print the address of a descriptor\n\
        multisig-balance DESCRIPTOR                      the balance of the multisig\n\
        multisig-pay DESCRIPTOR ADDRESS AMOUNT... [--out FILE]   an unsigned spend (default pending.neupay)\n\
-       multisig-sign PENDING                            add this wallet's signatures (shows the outputs)\n\
-       multisig-send PENDING                            submit once every input has M signatures\n\
+       multisig-sign [--yes] PENDING                            add this wallet's signatures (shows the outputs)\n\
+       multisig-send [--yes] PENDING                            submit once every input has M signatures\n\
        ask QUESTION        the chain's model answers (options --lane L, --max-tokens N)\n\
        model               the size, training and level of the chain's model\n\
      \n\
@@ -259,6 +259,32 @@ fn client_of(url: &str, cookie: Option<&std::path::Path>) -> Result<nb_wallet::R
         return Err(format!("the node at {url} is on {theirs}, this command on {}{flag}", want.name()));
     }
     Ok(client)
+}
+
+fn confirmation_args(args: &[String]) -> (bool, &[String]) {
+    match args {
+        [flag, rest @ ..] if flag == "--yes" => (true, rest),
+        _ => (false, args),
+    }
+}
+
+fn confirm(action: &str, approved: bool) -> Result<(), String> {
+    if approved {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "confirmation requires a terminal; explicitly pass --yes after the command for unattended use".into()
+        );
+    }
+    print!("Type {action} to confirm or press Enter to cancel: ");
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    std::io::stdin().read_line(&mut reply).map_err(|e| e.to_string())?;
+    if reply.trim() != action {
+        return Err("cancelled".into());
+    }
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -568,7 +594,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "send" => {
             // one or several pairs: ADDRESS AMOUNT [ADDRESS AMOUNT ...], all paid by one transaction
-            let pairs = &args[(i + 1).min(args.len())..];
+            let (approved, pairs) = confirmation_args(&args[i + 1..]);
             if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
                 return Err("send needs an address and an amount for each recipient".into());
             }
@@ -591,11 +617,19 @@ fn run(args: &[String]) -> Result<(), String> {
             let chain_id = decode_hex32(&chain_id_text).ok_or("bad genesis hash")?;
             let (tx, selection) =
                 pay(&wallet, &scan.mature(), &payments, &chain_id, change).map_err(|e| e.to_string())?;
-            let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
-            println!("outputs  {}", payments.len());
-            println!("inputs   {}", selection.inputs.len());
-            println!("change   {} NEU", format_amount(selection.change));
+            println!("network  {}", network.name());
+            for (lock, amount) in &payments {
+                println!(
+                    "pays     {} NEU to {}",
+                    format_amount(*amount),
+                    nb_wallet::address::encode_address(network.prefix(), *lock)
+                );
+            }
+            println!("total    {} NEU before fees", format_amount(selection.target));
+            println!("change   {} NEU to {}", format_amount(selection.change), wallet.keys[0].address);
             println!("fee      {} NEU", format_amount(selection.fee));
+            confirm("SEND", approved)?;
+            let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
             println!("txid     {txid}");
             Ok(())
         }
@@ -715,7 +749,10 @@ fn multisig(
             Ok(())
         }
         "multisig-sign" => {
-            let path = rest.first().ok_or("multisig-sign needs the pending file")?;
+            let (approved, rest) = confirmation_args(rest);
+            let [path] = rest else {
+                return Err("multisig-sign needs one pending file".into());
+            };
             let mut pending = Pending::parse(&read(path)?)?;
             // The spend must be for the node's chain and spend only this multisig's outputs before anything is shown
             // or signed.
@@ -737,6 +774,7 @@ fn multisig(
             let fee = pending.fee().ok_or("the outputs are larger than the inputs")?;
             println!("fee       {} NEU", format_amount(fee));
             let wallet = open(wallet_path)?;
+            confirm("SIGN", approved)?;
             let added = pending.sign(&wallet, &chain_id).map_err(|e| e.to_string())?;
             if added == 0 {
                 return Err("this wallet holds none of the multisig's keys (or has signed already)".into());
@@ -746,9 +784,21 @@ fn multisig(
             Ok(())
         }
         "multisig-send" => {
-            let path = rest.first().ok_or("multisig-send needs the pending file")?;
-            let tx = Pending::parse(&read(path)?)?.finish().map_err(|e| e.to_string())?;
+            let (approved, rest) = confirmation_args(rest);
+            let [path] = rest else {
+                return Err("multisig-send needs one pending file".into());
+            };
+            let pending = Pending::parse(&read(path)?)?;
             let client = client_of(rpc_url, cookie)?;
+            let chain_id = decode_hex32(&client.block_hash(0)?).ok_or("bad genesis hash")?;
+            pending.check(&chain_id).map_err(|e| e.to_string())?;
+            let tx = pending.finish().map_err(|e| e.to_string())?;
+            println!("network  {}", Network::current().name());
+            for (address, amount) in pending.summary() {
+                println!("pays      {} NEU to {address}", format_amount(amount));
+            }
+            println!("fee       {} NEU", format_amount(pending.fee().ok_or("invalid fee")?));
+            confirm("SEND", approved)?;
             let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
             println!("txid     {txid}");
             Ok(())
