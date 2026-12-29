@@ -1,0 +1,2475 @@
+--- main/node/Cargo.lock
++++ deployed-build-source/node/Cargo.lock
+@@ -525,14 +525,14 @@
+ 
+ [[package]]
+ name = "nb-block"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+ ]
+ 
+ [[package]]
+ name = "nb-chain"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "fips204",
+@@ -546,11 +546,11 @@
+ 
+ [[package]]
+ name = "nb-codec"
+-version = "1.1.3"
++version = "1.1.2"
+ 
+ [[package]]
+ name = "nb-cpuminer"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-block",
+@@ -563,14 +563,14 @@
+ 
+ [[package]]
+ name = "nb-difficulty"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "nb-block",
+ ]
+ 
+ [[package]]
+ name = "nb-gpuminer"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "nb-chain",
+  "nb-cpuminer",
+@@ -581,7 +581,7 @@
+ 
+ [[package]]
+ name = "nb-infer"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-pow",
+@@ -589,11 +589,11 @@
+ 
+ [[package]]
+ name = "nb-json"
+-version = "1.1.3"
++version = "1.1.2"
+ 
+ [[package]]
+ name = "nb-keystore"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "aes-gcm",
+  "argon2",
+@@ -608,7 +608,7 @@
+ 
+ [[package]]
+ name = "nb-node"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-block",
+@@ -626,7 +626,7 @@
+ 
+ [[package]]
+ name = "nb-pow"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "cc",
+@@ -635,7 +635,7 @@
+ 
+ [[package]]
+ name = "nb-seeder"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-chain",
+@@ -644,7 +644,7 @@
+ 
+ [[package]]
+ name = "nb-store"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-chain",
+@@ -653,7 +653,7 @@
+ 
+ [[package]]
+ name = "nb-tx"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "fips204",
+@@ -662,7 +662,7 @@
+ 
+ [[package]]
+ name = "nb-wallet"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-chain",
+@@ -676,7 +676,7 @@
+ 
+ [[package]]
+ name = "nb-wasm"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "nb-json",
+  "nb-keystore",
+@@ -686,7 +686,7 @@
+ 
+ [[package]]
+ name = "nb-work"
+-version = "1.1.3"
++version = "1.1.2"
+ dependencies = [
+  "blake3",
+  "nb-block",
+--- main/node/Cargo.toml
++++ deployed-build-source/node/Cargo.toml
+@@ -8,7 +8,7 @@
+ 
+ # Shared by all member crates.
+ [workspace.package]
+-version = "1.1.3"
++version = "1.1.2"
+ edition = "2024"
+ license = "Apache-2.0"
+ 
+--- main/node/crates/nb-chain/src/model.rs
++++ deployed-build-source/node/crates/nb-chain/src/model.rs
+@@ -111,7 +111,28 @@
+     pub assumed: bool,
+ }
+ 
++// One immutable parent allocation only. A weak reference cannot retain model
++// arrays or match a different allocation, even across a reorganisation.
++type Identity = ([u8; 32], [u8; 32]);
++type WarmIdentity = (std::sync::Weak<State>, Identity);
++static PREPARED: std::sync::Mutex<Option<WarmIdentity>> = std::sync::Mutex::new(None);
++
+ impl BlockState {
++    /// Called off the node lock for the model already computed by the verified parent.
++    pub fn prepare_next_identity(&self) {
++        if self.next_pending || self.next.is_weights_only() || Arc::ptr_eq(&self.model, &self.next) {
++            return;
++        }
++        let id = (self.next.model_root(), self.next.weights_id());
++        *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(&self.next), id));
++    }
++
++    fn cached_identity(&self) -> Option<Identity> {
++        let model = Arc::downgrade(&self.next);
++        PREPARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
++            .filter(|(weak, _)| weak.ptr_eq(&model)).map(|(_, id)| *id)
++    }
++
+     pub fn lanes(&self) -> usize {
+         self.anchors.len()
+     }
+@@ -544,6 +565,7 @@
+         st_p: &BlockState,
+         st_pp: &BlockState,
+     ) -> Result<(BlockState, Work), ProofError> {
++        let start = std::time::Instant::now();
+         let (lane, target, (work, capped), run, keyed) = self.block_shape(block, parent, height, st_p, st_pp)?;
+         if let Some(src) = self.ledger.clone() {
+             return self.verify_block_ledger(
+@@ -559,6 +581,7 @@
+         if check && !target.admits(&self.ticket(st_p, height, lane, &block.header.attempt_key())) {
+             return Err(ProofError::BadPow);
+         }
++        let ticket_at = start.elapsed();
+         let sum = if keyed.is_empty() {
+             GradSum::new(st_pp.model.profile())
+         } else {
+@@ -569,9 +592,17 @@
+         };
+ 
+         // M(B) = M_next(P), computed when P was validated.
++        let sum_at = start.elapsed();
+         let mut st = self.child_state(block, st_p, lane, run);
+         self.grow(&mut st, height);
++        let child_at = start.elapsed();
+         self.advance(&mut st, &sum, height);
++        let end = start.elapsed();
++        if end.as_millis() >= 500 && st_p.model.profile().active_params() > 1_000_000 {
++            eprintln!("nb-chain: height {height} ms shape+ticket={} sum={} child={} advance={}",
++                ticket_at.as_millis(), (sum_at-ticket_at).as_millis(),
++                (child_at-sum_at).as_millis(), (end-child_at).as_millis());
++        }
+         let want = self.commitment(height, &st_p.model_root, &st.next_root, &st.bind_next.root, &st_p.history.root());
+         let witness = block.txs.first().and_then(|cb| cb.inputs.first()).map(|i| &i.witness[..]).unwrap_or(&[]);
+         if !witness.starts_with(&want) {
+@@ -702,9 +733,16 @@
+         let model = st_p.next.clone();
+         let same = Arc::ptr_eq(&model, &st_p.model);
+         let ledger = self.ledger.is_some();
++        let (model_root, weights_id) = if same {
++            (st_p.model_root, st_p.weights_id)
++        } else if ledger {
++            (st_p.model_root, model.weights_id())
++        } else {
++            st_p.cached_identity().unwrap_or_else(|| (model.model_root(), model.weights_id()))
++        };
+         BlockState {
+-            model_root: if same || ledger { st_p.model_root } else { model.model_root() },
+-            weights_id: if same { st_p.weights_id } else { model.weights_id() },
++            model_root,
++            weights_id,
+             next: model.clone(),
+             stepped: model.clone(),
+             model,
+@@ -960,11 +998,28 @@
+         let mut next_steps = st.steps;
+         if sum.count() > 0 {
+             let mut m = (*st.model).clone();
+-            m.step_capped(sum, st.steps, 1, self.max_delta_bytes);
++            // Independent read-only consumers of the same fully checked gradient sum.
++            let profile = st.model.profile();
++            let bind = || {
++                let b = Arc::new(BoundSum::of_sum(profile, sum));
++                let r = BindRef::of(&b);
++                (b, r)
++            };
++            let mut step = || m.step_capped(sum, st.steps, 1, self.max_delta_bytes);
++            let (b, r) = std::thread::scope(|scope| {
++                if (cfg!(test) || profile.active_params() > 1_000_000)
++                    && let Ok(t) = std::thread::Builder::new().name("nb-bound".into()).spawn_scoped(scope, bind)
++                {
++                    step();
++                    return t.join().expect("bound sum preparation");
++                }
++                step();
++                bind()
++            });
+             next = Arc::new(m);
+             next_steps += 1;
+-            st.bsum_next = Arc::new(BoundSum::of_sum(st.model.profile(), sum));
+-            st.bind_next = BindRef::of(&st.bsum_next);
++            st.bsum_next = b;
++            st.bind_next = r;
+         }
+         st.stepped = next.clone();
+         if let Some(p) = st.pending
+@@ -1152,3 +1207,27 @@
+ 
+ /// A sum of a list on an engine (`sum_on_best`): the sum and the outcomes, or `()` when the engine failed.
+ type SumRun<'a> = dyn Fn(&dyn Evaluator) -> Result<(GradSum, Vec<Outcome>), ()> + 'a;
++
++#[cfg(test)]
++#[test]
++fn prepared_identity_follows_only_its_verified_parent() {
++    use crate::demo;
++    let mut chain = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
++    let mut held = vec![];
++    for _ in 0..3 {
++        let (block, more) = demo::mine(&chain, 0, vec![], chain.valid_shares(held), 600, 3);
++        chain.connect_block(&block).unwrap();
++        held = more;
++    }
++    let p = chain.tip_state();
++    let mut other = (*p).clone();
++    other.next = Arc::new((*p.next).clone());
++    let expected = (p.next.model_root(), p.next.weights_id());
++    p.prepare_next_identity();
++    assert_eq!(p.cached_identity(), Some(expected));
++    assert_eq!(other.cached_identity(), None);
++    let (block, _) = demo::mine(&chain, 0, vec![], chain.valid_shares(held), 600, 2);
++    chain.connect_block(&block).unwrap();
++    let tip = chain.tip_state();
++    assert_eq!((tip.model_root, tip.weights_id), expected);
++}
+--- main/node/crates/nb-chain/src/state.rs
++++ deployed-build-source/node/crates/nb-chain/src/state.rs
+@@ -8,12 +8,10 @@
+ //! use `connect_verified`. `ChainState` is a single-owner value without locking. Everything is deterministic: ordered
+ //! maps only, no clock (the current time is a parameter), no floating point.
+ //!
+-//! Memory: a model state is large (about 1.2 GB at S6), so by default we keep the tip and its parent, plus
++//! Memory: a model state is large (about 1.2 GB at S6), so only the states of the tip and its parent are kept, plus
+ //! checkpoints at the last two heights divisible by `CHECKPOINT_EVERY`, each with its parent's state. A
+ //! reorganisation (at most `MAX_DEEP_REORG` blocks) or a disconnect replays from the newest checkpoint at or below the new
+ //! tip (two cover any 12-block reorganisation), or from the genesis state.
+-//! Set NB_KEEP_GRANDPARENT=1 to keep one more recent state in memory after a new block connects.
+-//! This lets a competing child reuse its parent and grandparent. Checkpoint files are unchanged.
+ 
+ use std::collections::{BTreeMap, BTreeSet, VecDeque};
+ use std::sync::Arc;
+@@ -44,7 +42,7 @@
+ /// were checked when the blocks were accepted, so no target is compared; the model updates still run.
+ pub struct StateReplay {
+     // Capture the exact chain prefix. Disk reads and genesis expansion happen in run(), outside the node lock.
+-    disk: Option<Box<ReplayPrefix>>,
++    disk: Option<(Option<std::path::PathBuf>, [u8; 32], Vec<Block>)>,
+     height: u32,
+     p: Arc<BlockState>,
+     pp: Arc<BlockState>,
+@@ -52,8 +50,6 @@
+     blocks: Vec<Block>,
+ }
+ 
+-type ReplayPrefix = (Option<std::path::PathBuf>, [u8; 32], Vec<Block>);
+-
+ impl StateReplay {
+     /// A replay on the states `p` (of the block at `height`, whose header is `header`) and `pp`, with no block yet.
+     pub fn from_states(height: u32, p: Arc<BlockState>, pp: Arc<BlockState>, header: Header) -> StateReplay {
+@@ -69,8 +65,7 @@
+     pub fn run(self, params: &ChainParams) -> Result<(Arc<BlockState>, Arc<BlockState>), ProofError> {
+         let (mut p, mut pp, mut parent, mut height) = (self.p, self.pp, self.header, self.height);
+         let mut prefix = Vec::new();
+-        if let Some(source) = self.disk {
+-            let (dir, chain_id, blocks) = *source;
++        if let Some((dir, chain_id, blocks)) = self.disk {
+             let end = (blocks.len() - 1) as u32;
+             let (base, a, b) = ChainState::load_for_branch(dir.as_deref(), params, &chain_id, &blocks, end)
+                 .unwrap_or_else(|| {
+@@ -380,11 +375,7 @@
+             // Only handles are retained for the unused starting pair.
+             let st = self.tip_state();
+             return Ok(StatesAt::Replay(StateReplay {
+-                disk: Some(Box::new((
+-                    self.checkpoint_dir.clone(),
+-                    self.chain_id,
+-                    self.blocks[..=height as usize].to_vec(),
+-                ))),
++                disk: Some((self.checkpoint_dir.clone(), self.chain_id, self.blocks[..=height as usize].to_vec())),
+                 ..StateReplay::from_states(0, st.clone(), st, self.blocks[0].header)
+             }));
+         };
+@@ -773,6 +764,8 @@
+             }
+         }
+         self.states.push_back(st);
++        // A competing child of the tip's parent needs that parent and its
++        // parent. Optionally keep one extra validated state to avoid replay.
+         let keep = if std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1") { 3 } else { 2 };
+         while self.states.len() > keep {
+             self.states.pop_front();
+--- main/node/crates/nb-chain/src/tests.rs
++++ deployed-build-source/node/crates/nb-chain/src/tests.rs
+@@ -627,30 +627,6 @@
+ }
+ 
+ #[test]
+-fn recent_parent_pair_matches_cold_replay() {
+-    let mut chain = state(false);
+-    chain.params.checkpoint_every = 6;
+-    let blocks = grow_chain(&mut chain, 6, 2);
+-    let mut reference = state(false);
+-    reference.params.checkpoint_every = 6;
+-    for b in &blocks[..5] {
+-        reference.connect_block(b).unwrap();
+-    }
+-    let kept = matches!(chain.states_at_plan(5).unwrap(), crate::state::StatesAt::Kept(_, _));
+-    let (p, pp) = chain.states_at(5).unwrap();
+-    assert_eq!(kept, std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1"));
+-    assert_eq!(p.model_root, reference.tip_state().model_root);
+-    assert_eq!(pp.model_root, reference.state_at(4).unwrap().model_root);
+-    assert_eq!(p.bind_next.root, reference.tip_state().bind_next.root);
+-    assert!(chain.state_at(3).is_none());
+-    let original = chain.chain_work();
+-    chain.rewind_to(5).unwrap();
+-    chain.connect_block(&blocks[5]).unwrap();
+-    assert_eq!(chain.chain_work(), original);
+-    assert_eq!(chain.tip_id(), blocks[5].id());
+-}
+-
+-#[test]
+ fn prepared_reorg_matches_full_replay_and_rejects_stale_seed() {
+     let mut main = state(false);
+     main.params.checkpoint_every = 2;
+@@ -677,3 +653,29 @@
+     assert_eq!(main.chain_work(), fork.chain_work());
+     assert_eq!(main.state_at(8).unwrap().model_root, fork.state_at(8).unwrap().model_root);
+ }
++
++#[test]
++fn recent_parent_pair_matches_cold_replay() {
++    let mut chain = state(false);
++    chain.params.checkpoint_every = 6;
++    let blocks = grow_chain(&mut chain, 6, 2);
++    let mut reference = state(false);
++    reference.params.checkpoint_every = 6;
++    for b in &blocks[..5] {
++        reference.connect_block(b).unwrap();
++    }
++    let start = std::time::Instant::now();
++    let kept = matches!(chain.states_at_plan(5).unwrap(), crate::state::StatesAt::Kept(_, _));
++    let (p, pp) = chain.states_at(5).unwrap();
++    println!("kept={kept} parent lookup {:?}", start.elapsed());
++    assert_eq!(kept, std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1"));
++    assert_eq!(p.model_root, reference.tip_state().model_root);
++    assert_eq!(pp.model_root, reference.state_at(4).unwrap().model_root);
++    assert_eq!(p.bind_next.root, reference.tip_state().bind_next.root);
++    assert!(chain.state_at(3).is_none());
++    let original = chain.chain_work();
++    chain.rewind_to(5).unwrap();
++    chain.connect_block(&blocks[5]).unwrap();
++    assert_eq!(chain.chain_work(), original);
++    assert_eq!(chain.tip_id(), blocks[5].id());
++}
+--- main/node/crates/nb-cpuminer/src/dashboard.rs
++++ deployed-build-source/node/crates/nb-cpuminer/src/dashboard.rs
+@@ -136,7 +136,6 @@
+ 
+ /// Everything that one frame shows.
+ struct View<'a> {
+-    progress: String,
+     info: &'a Info,
+     hardware: &'a Hardware,
+     online: bool,
+@@ -450,8 +449,8 @@
+     let right = miner_column(v, t, flash, right_width);
+     let mut out = String::from("\x1b[H");
+     out.push_str(BG);
+-    let subtitle = if v.progress.is_empty() { "training steps as proof of work" } else { &v.progress };
+-    let subs = ["", v.info.title.as_str(), subtitle, v.info.node.as_str(), v.info.device.as_str()];
++    let subs =
++        ["", v.info.title.as_str(), "training steps as proof of work", v.info.node.as_str(), v.info.device.as_str()];
+     for (i, logo) in LOGO.iter().enumerate() {
+         // the solid letter is the live dot, in the accent colour
+         let cut: usize = logo.char_indices().nth(12).map_or(logo.len(), |(b, _)| b);
+@@ -589,7 +588,6 @@
+         }
+         let hw = hardware();
+         let view = View {
+-            progress: stats.startup_status(),
+             info,
+             hardware: &hw,
+             online: true,
+@@ -630,7 +628,6 @@
+ 
+     fn view<'a>(info: &'a Info, hardware: &'a Hardware, blocks: &'a [FoundBlock]) -> View<'a> {
+         View {
+-            progress: String::new(),
+             info,
+             hardware,
+             online: true,
+--- main/node/crates/nb-cpuminer/src/lib.rs
++++ deployed-build-source/node/crates/nb-cpuminer/src/lib.rs
+@@ -74,28 +74,9 @@
+     pub accepted: AtomicU64,
+     pub rejected: AtomicU64,
+     pub jobs: AtomicU64,
+-    startup: Mutex<&'static str>,
+-    received: AtomicU64,
+ }
+ 
+ impl Stats {
+-    fn phase(&self, label: &'static str) {
+-        if self.jobs.load(Ordering::Relaxed) == 0 {
+-            *self.startup.lock().expect("startup") = label;
+-        }
+-    }
+-
+-    /// Human-readable first-job progress. Count payload bytes, including retries.
+-    pub fn startup_status(&self) -> String {
+-        if self.jobs.load(Ordering::Relaxed) != 0 {
+-            return String::new();
+-        }
+-        let label = *self.startup.lock().expect("startup");
+-        let label = if label.is_empty() { "waiting for work" } else { label };
+-        let bytes = self.received.load(Ordering::Relaxed);
+-        if bytes == 0 { label.to_owned() } else { format!("{label} ({:.1} MiB received)", bytes as f64 / 1048576.0) }
+-    }
+-
+     /// What a miner prints when the connection ends. Ended before the first job: a node without `--miner-lock`, a
+     /// pool restarting, or a model download that failed (the trace says which).
+     pub fn disconnect_message(&self) -> &'static str {
+@@ -492,16 +473,6 @@
+                 Ok(FrameOut::Message { msg_type, payload, consumed }) => {
+                     match msg_type {
+                         t if ModelChannel::carries(t) => {
+-                            if shared.stats.jobs.load(Ordering::Relaxed) == 0 {
+-                                shared.stats.received.fetch_add(payload.len() as u64, Ordering::Relaxed);
+-                                match t {
+-                                    MSG_MODEL_BEGIN => shared.stats.phase("receiving weights"),
+-                                    MSG_BIND_BEGIN => shared.stats.phase("receiving bound sum"),
+-                                    MSG_DELTA_BEGIN => shared.stats.phase("receiving model update"),
+-                                    MSG_MODEL_END | MSG_DELTA_END | MSG_BIND_END => shared.stats.phase("checking data"),
+-                                    _ => {}
+-                                }
+-                            }
+                             // New weights mean the tip moved: the current job's parent is no longer the tip, so a
+                             // block found on it could only be a side block. It goes on share-only now (its attempts
+                             // are shares of the next block's round), not when the transfer ends.
+@@ -519,18 +490,13 @@
+                                         trace_work(&format!("model {}.. stepped by its coded update", short_id(&id)));
+                                     }
+                                     needed.retain(|x| *x != id);
+-                                    shared.stats.phase("weights ready, waiting for job data");
+                                 }
+-                                Ok(Taken::Sum(root)) => {
+-                                    needed.retain(|x| *x != root);
+-                                    shared.stats.phase("bound sum ready, waiting for job data");
+-                                }
++                                Ok(Taken::Sum(root)) => needed.retain(|x| *x != root),
+                                 Ok(Taken::DeltaUnusable { to, why }) => {
+                                     trace_work(&format!(
+                                         "coded update to {}.. not applied ({why}): asking for the whole model",
+                                         short_id(&to)
+                                     ));
+-                                    shared.stats.phase("update failed, requested weights");
+                                     needed.push(to);
+                                     send(shared, &frames::ref_frame(MSG_NEED, SEED_MODEL, &to));
+                                 }
+@@ -556,12 +522,7 @@
+                                 channel.sum(&s.id).is_some()
+                             };
+                             if !have {
+-                                shared.stats.phase(if s.kind == SEED_MODEL {
+-                                    "downloading weights"
+-                                } else {
+-                                    "downloading bound sum"
+-                                });
+-                                match download(&s, &shared.stats) {
++                                match download(&s) {
+                                     Ok(Got::Model(id, model)) => {
+                                         trace_work(&format!(
+                                             "downloaded model {}.. ({} parts)",
+@@ -569,7 +530,6 @@
+                                             s.urls.len()
+                                         ));
+                                         channel.add_model(id, Arc::new(model));
+-                                        shared.stats.phase("download checked, waiting for job data");
+                                     }
+                                     Ok(Got::Sum(root, sum)) => {
+                                         trace_work(&format!(
+@@ -578,11 +538,9 @@
+                                             s.urls.len()
+                                         ));
+                                         channel.add_sum(root, Arc::new(sum));
+-                                        shared.stats.phase("download checked, waiting for job data");
+                                     }
+                                     Err(e) => {
+                                         trace_work(&format!("download failed ({e}): asking the pool for the frames"));
+-                                        shared.stats.phase("download failed, requested direct transfer");
+                                         needed.push(s.id);
+                                         send(shared, &frames::ref_frame(MSG_NEED, s.kind, &s.id));
+                                     }
+@@ -590,7 +548,6 @@
+                             }
+                         }
+                         MSG_STOP => {
+-                            shared.stats.phase("work paused by server");
+                             trace_work("stop received");
+                             retire(shared);
+                             // The node's tip changed outside the usual order (invalidateblock cut the chain back to the
+@@ -627,20 +584,7 @@
+                                     ));
+                                     return;
+                                 }
+-                                (Some(_), Some(_), None) => {
+-                                    let reason = if datasets.contains_key(&job.dataset_id) {
+-                                        "lane tokens incompatible with model"
+-                                    } else {
+-                                        "missing training lane file"
+-                                    };
+-                                    shared.stats.phase(reason);
+-                                    eprintln!(
+-                                        "skipping job {} ({reason}, dataset {}..)",
+-                                        job.id,
+-                                        short_id(&job.dataset_id)
+-                                    );
+-                                    *shared.current.lock().expect("current job") = None;
+-                                }
++                                (Some(_), Some(_), None) => *shared.current.lock().expect("current job") = None,
+                             }
+                         }
+                         nb_work::verify::MSG_VCALL => {
+@@ -825,7 +769,7 @@
+ /// refused, never mined on. A part fails only when no data comes for `STALL` (however long a slow link takes for the
+ /// whole part: a total limit of 120 s per part made a 254 MB model impossible to fetch below about 17 Mbit/s, and the
+ /// miner then never started), and each part is tried `PART_TRIES` times.
+-fn download(s: &Seeds, stats: &Stats) -> Result<Got, String> {
++fn download(s: &Seeds) -> Result<Got, String> {
+     if s.urls.is_empty() {
+         return Err("no URL".into());
+     }
+@@ -847,7 +791,7 @@
+                     if i >= n {
+                         return;
+                     }
+-                    let r = fetch_part(&agent, &urls[i], i, n, stats);
++                    let r = fetch_part(&agent, &urls[i], i, n);
+                     *slots[i].lock().expect("download slot") = Some(r);
+                 }
+             });
+@@ -857,18 +801,13 @@
+         .into_iter()
+         .map(|m| m.into_inner().expect("download slot").unwrap_or_else(|| Err("a part was not fetched".into())))
+         .collect();
+-    stats.phase("checking download");
+     let mut raw: Vec<u8> = Vec::new();
+     for (url, part) in s.urls.iter().zip(parts) {
+         let part = part?;
+         if part.len() as u64 > PART_MAX || raw.len() + part.len() > FILE_MAX {
+             return Err(format!("{url}: larger than a part may be"));
+         }
+-        if raw.is_empty() {
+-            raw = part;
+-        } else {
+-            raw.extend_from_slice(&part);
+-        }
++        raw.extend_from_slice(&part);
+     }
+     assemble(&raw, s.kind, &s.id)
+ }
+@@ -883,7 +822,7 @@
+ 
+ /// Part `i` of `n` at `url`: `PART_TRIES` tries, each after the first resuming where the last one stopped (an HTTP range
+ /// request; a server that answers with the whole part again replaces what was kept). At most `PART_MAX` bytes.
+-fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize, stats: &Stats) -> Result<Vec<u8>, String> {
++fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize) -> Result<Vec<u8>, String> {
+     let mut part: Vec<u8> = Vec::new();
+     let mut last = String::new();
+     for attempt in 1..=PART_TRIES {
+@@ -896,20 +835,7 @@
+                     part.clear();
+                 }
+                 let room = PART_MAX + 1 - part.len() as u64;
+-                let mut reader = resp.into_reader().take(room);
+-                let mut chunk = [0u8; 16384];
+-                let result = loop {
+-                    match reader.read(&mut chunk) {
+-                        Ok(0) => break Ok(()),
+-                        Ok(len) => {
+-                            part.extend_from_slice(&chunk[..len]);
+-                            stats.received.fetch_add(len as u64, Ordering::Relaxed);
+-                        }
+-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+-                        Err(e) => break Err(e),
+-                    }
+-                };
+-                match result {
++                match resp.into_reader().take(room).read_to_end(&mut part) {
+                     Ok(_) => return Ok(part),
+                     Err(e) => {
+                         trace_work(&format!(
+@@ -1050,96 +976,6 @@
+ #[cfg(test)]
+ mod download_tests {
+     use super::*;
+-
+-    #[test]
+-    fn first_job_progress_ends_on_install() {
+-        let stats = Stats::default();
+-        assert_eq!(stats.startup_status(), "waiting for work");
+-        stats.phase("downloading weights");
+-        stats.received.fetch_add(1048576, Ordering::Relaxed);
+-        assert_eq!(stats.startup_status(), "downloading weights (1.0 MiB received)");
+-        stats.jobs.store(1, Ordering::Relaxed);
+-        assert!(stats.startup_status().is_empty());
+-    }
+-
+-    #[test]
+-    fn first_job_reports_fallback_frames_and_stop() {
+-        let (parts, id) = model_parts(1);
+-        let profile = nb_pow::neuralhash::Profile::parse(nb_chain::demo::PROFILE_R).unwrap();
+-        let lane = Arc::new(Dataset::test(&profile, 16));
+-        let dataset_id = lane.id();
+-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+-        let miner = start_with(
+-            server.local_addr().unwrap(),
+-            "progress-test",
+-            nb_work::ANY_LANE,
+-            datasets(vec![lane]),
+-            |_| vec![],
+-        )
+-        .unwrap();
+-        let (mut writer, _) = server.accept().unwrap();
+-        let wait = |label: &str| {
+-            let start = Instant::now();
+-            while !miner.stats().startup_status().starts_with(label) {
+-                assert!(
+-                    start.elapsed() < Duration::from_secs(5),
+-                    "wanted {label}, got {}",
+-                    miner.stats().startup_status()
+-                );
+-                std::thread::sleep(Duration::from_millis(5));
+-            }
+-        };
+-        wait("waiting for work");
+-        let seed = Seeds { kind: SEED_MODEL, id, urls: vec!["unsupported://fixture".into()] };
+-        writer.write_all(&seed.encode()).unwrap();
+-        wait("download failed");
+-        let raw = &parts[0];
+-        let FrameOut::Message { consumed, .. } = frames::parse_frame(raw).unwrap() else { panic!("fixture") };
+-        writer.write_all(&raw[..consumed]).unwrap();
+-        wait("receiving weights");
+-        writer.write_all(&raw[consumed..]).unwrap();
+-        wait("weights ready");
+-        assert!(miner.stats().received.load(Ordering::Relaxed) > 0);
+-        writer.write_all(&frames::frame(MSG_STOP, &[])).unwrap();
+-        wait("work paused");
+-        let mut job = Job {
+-            id: 1,
+-            clean: true,
+-            version: 1,
+-            parent: [0; 32],
+-            time_start: 1,
+-            time_window: 60,
+-            lane: 0,
+-            aflags: 0,
+-            bits: 0,
+-            target: [0; 32],
+-            share_target: [0; 32],
+-            coinbase_prefix: vec![],
+-            coinbase_suffix: vec![],
+-            extranonce_size: 4,
+-            branch: vec![],
+-            tx_count: 1,
+-            share_root: [0; 32],
+-            height: 1,
+-            expiry: u64::MAX,
+-            weights_id: id,
+-            dataset_id: [0; 32],
+-            bind_root: [0; 32],
+-        };
+-        writer.write_all(&job.encode()).unwrap();
+-        wait("missing training lane file");
+-        assert_eq!(miner.stats().jobs.load(Ordering::Relaxed), 0);
+-        job.id += 1;
+-        job.dataset_id = dataset_id;
+-        writer.write_all(&job.encode()).unwrap();
+-        let start = Instant::now();
+-        while miner.stats().jobs.load(Ordering::Relaxed) == 0 {
+-            assert!(start.elapsed() < Duration::from_secs(5));
+-            std::thread::sleep(Duration::from_millis(5));
+-        }
+-        assert!(miner.stats().startup_status().is_empty());
+-        miner.stop();
+-    }
+ 
+     // A downloaded file is used only when it is exactly the announced model: a tampered byte, another id, or trailing
+     // data is refused (the miner then asks the pool for the frames).
+@@ -1264,23 +1100,21 @@
+         for mode in [Serve::Plain, Serve::CutThenResume, Serve::CutThenWhole] {
+             let (base, peak) = server(parts.clone(), mode);
+             let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+-            let stats = Stats::default();
+-            let got = download(&seeds, &stats).expect("the model despite cut parts");
+-            assert!(stats.received.load(Ordering::Relaxed) >= parts.iter().map(|p| p.len() as u64).sum::<u64>());
++            let got = download(&seeds).expect("the model despite cut parts");
+             assert!(matches!(got, Got::Model(i, _) if i == id));
+             assert!(peak.load(Ordering::SeqCst) as usize <= PARALLEL_PARTS, "at most {PARALLEL_PARTS} parts at once");
+         }
+         // A part refused on every try: the download fails (no partial or wrong model is used).
+         let (base, _) = server(parts.clone(), Serve::RefusePart1);
+         let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+-        assert!(download(&seeds, &Stats::default()).is_err());
++        assert!(download(&seeds).is_err());
+         // The parts in the wrong order (a CDN serving stale parts of another layout): refused.
+         let (base, _) = server(parts.iter().rev().cloned().collect(), Serve::Plain);
+         let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+-        assert!(download(&seeds, &Stats::default()).is_err(), "pieces that do not fit are refused");
++        assert!(download(&seeds).is_err(), "pieces that do not fit are refused");
+         // Another file's id: refused.
+         let (base, _) = server(parts.clone(), Serve::Plain);
+         let seeds = Seeds { kind: SEED_MODEL, id: [7; 32], urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
+-        assert!(download(&seeds, &Stats::default()).is_err());
+-    }
+-}
++        assert!(download(&seeds).is_err());
++    }
++}
+--- main/node/crates/nb-cpuminer/src/main.rs
++++ deployed-build-source/node/crates/nb-cpuminer/src/main.rs
+@@ -199,10 +199,6 @@
+             let attempts = stats.attempts.load(Ordering::Relaxed);
+             let now = Instant::now();
+             let rate = (attempts - last_attempts) as f64 / now.duration_since(last).as_secs_f64();
+-            let progress = stats.startup_status();
+-            if !progress.is_empty() {
+-                println!("  {progress}");
+-            }
+             println!(
+                 "{:>5}s  {:>8.2} attempts/s  shares {}  blocks {} (accepted {}, rejected {})",
+                 started.elapsed().as_secs(),
+--- main/node/crates/nb-gpuminer/src/run.rs
++++ deployed-build-source/node/crates/nb-gpuminer/src/run.rs
+@@ -294,10 +294,6 @@
+         }
+         last.0 = now;
+         let s = miner.stats();
+-        let progress = s.startup_status();
+-        if !progress.is_empty() {
+-            println!("  {progress}");
+-        }
+         println!(
+             "{:>6}s  {}  shares {}  blocks {} (accepted {}, rejected {})",
+             started.elapsed().as_secs(),
+--- main/node/crates/nb-gpuminer/tests/emulated.rs
++++ deployed-build-source/node/crates/nb-gpuminer/tests/emulated.rs
+@@ -40,8 +40,7 @@
+     network.p2p_port = 0;
+     network.work_port = 0;
+     network.rpc_port = 0;
+-    let node =
+-        Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true, ledger: false }).expect("node");
++    let node = Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true }).expect("node");
+     let live = Live::new();
+     let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+     node.set_miner_lock(demo::MINER_LOCK);
+--- main/node/crates/nb-node/src/daemon.rs
++++ deployed-build-source/node/crates/nb-node/src/daemon.rs
+@@ -239,6 +239,24 @@
+     /// when their sockets close. The listener is non-blocking and polled every
+     /// 50 ms so that the handle can stop it.
+     pub fn start_work_service(&self, addr: SocketAddr, log: Arc<Log>, live: Arc<Live>) -> std::io::Result<WorkHandle> {
++        self.start_listener(addr, log, live, false)
++    }
++    pub fn start_finder_service(
++        &self,
++        addr: SocketAddr,
++        log: Arc<Log>,
++        live: Arc<Live>,
++    ) -> std::io::Result<WorkHandle> {
++        assert!(addr.ip().is_loopback());
++        self.start_listener(addr, log, live, true)
++    }
++    fn start_listener(
++        &self,
++        addr: SocketAddr,
++        log: Arc<Log>,
++        live: Arc<Live>,
++        finder: bool,
++    ) -> std::io::Result<WorkHandle> {
+         let listener = TcpListener::bind(addr)?;
+         listener.set_nonblocking(true)?;
+         let local = listener.local_addr()?;
+@@ -248,7 +266,7 @@
+         let join = std::thread::spawn(move || {
+             // A fresh job when no block came for JOB_REFRESH_SECS, on its own thread so that a slow miner socket never
+             // holds up the accept loop.
+-            let refresher = {
++            let refresher = (!finder).then(|| {
+                 let (node, stop) = (node.clone(), stop2.clone());
+                 std::thread::spawn(move || {
+                     let mut ticks = 0u64;
+@@ -262,7 +280,7 @@
+                         }
+                     }
+                 })
+-            };
++            });
+             while !stop2.load(Ordering::Relaxed) {
+                 match listener.accept() {
+                     Ok((stream, _)) => {
+@@ -270,7 +288,7 @@
+                         let node = node.clone();
+                         let log = log.clone();
+                         let live = live.clone();
+-                        std::thread::spawn(move || serve_miner(stream, node, log, live));
++                        std::thread::spawn(move || serve_miner(stream, node, log, live, finder));
+                     }
+                     // No session waiting, a connection that ended before it was accepted, or no
+                     // descriptor left for it: the listener still works, so wait a little and accept again.
+@@ -278,7 +296,9 @@
+                 }
+             }
+             stop2.store(true, Ordering::Relaxed);
+-            let _ = refresher.join();
++            if let Some(r) = refresher {
++                let _ = r.join();
++            }
+         });
+         Ok(WorkHandle { addr: local, stop, join: Some(join) })
+     }
+@@ -479,6 +499,17 @@
+             return 1;
+         }
+     };
++    let _finder = if std::env::var("NB_FINDER").as_deref() == Ok("1") {
++        match node.start_finder_service("127.0.0.1:17553".parse().unwrap(), log.clone(), live.clone()) {
++            Ok(h) => Some(h),
++            Err(e) => {
++                eprintln!("finder listener: {e}");
++                return 1;
++            }
++        }
++    } else {
++        None
++    };
+     // Stored blocks above the state file wait for the remote verifiers (`Node::open`): checked once one has said it is
+     // ready, or after the grace (then the CPU fallback takes what they cannot).
+     let deferred = node.deferred_count();
+@@ -528,12 +559,26 @@
+     spawn_seed_connector(node, target);
+ }
+ 
++// Optional local relay pacing. Never change ordinary DNS or public peer retries.
++fn relay_interval(target: &str, rules: &str) -> Option<Duration> {
++    let addr = target.parse::<SocketAddr>().ok()?;
++    if !addr.ip().is_loopback() {
++        return None;
++    }
++    rules.split(',').find_map(|rule| {
++        let (name, value) = rule.trim().split_once('=')?;
++        let seconds = value.parse::<u64>().ok()?;
++        (name == target && (1..=3600).contains(&seconds)).then(|| Duration::from_secs(seconds))
++    })
++}
++
+ /// Keeps one seed peer dialled: a lost connection is re-dialled, and a dial
+ /// that fails (or a connection the peer cap refuses) backs off from 1 s,
+ /// doubling to 30 s. Only a completed handshake resets the delay. The name is
+ /// resolved again at every dial.
+ fn spawn_seed_connector(node: Node, target: String) {
+     std::thread::spawn(move || {
++        let interval = relay_interval(&target, &std::env::var("NB_LOCAL_RELAY_INTERVALS").unwrap_or_default());
+         let mut delay = Duration::from_secs(1);
+         loop {
+             let addrs = resolve(&target);
+@@ -542,7 +587,16 @@
+             if addrs.len() > 1 {
+                 node.address_book().learn(&addrs);
+             }
+-            if dial_seed_addresses(&node, &addrs, Duration::from_secs(5)) {
++            let mut attempted = false;
++            let ready = dial_seed_addresses(&node, &addrs, Duration::from_secs(5), &mut attempted);
++            if attempted && let Some(wait) = interval {
++                // Count from the end of the handshake attempt. This also covers
++                // discovery relays that close immediately after sending addresses.
++                delay = Duration::from_secs(1);
++                std::thread::sleep(wait);
++                continue;
++            }
++            if ready {
+                 delay = Duration::from_secs(1);
+                 std::thread::sleep(Duration::from_secs(2));
+                 continue;
+@@ -556,34 +610,35 @@
+ /// TCP registration alone does not make a usable seed. Give each new session a chance
+ /// to handshake, then try the next DNS answer. A slow session can still finish in the
+ /// background under the normal P2P timeout. Never redial an already registered socket.
+-fn dial_seed_addresses(node: &Node, addrs: &[SocketAddr], timeout: Duration) -> bool {
++fn dial_seed_addresses(node: &Node, addrs: &[SocketAddr], timeout: Duration, attempted: &mut bool) -> bool {
+     if addrs.iter().any(|addr| node.peers.has_handshake(addr)) {
+         return true;
+     }
+     for addr in addrs {
+-        if node.is_peer_connected(addr) || node.connect_peer(*addr).is_err() {
++        if node.is_peer_connected(addr) {
+             continue;
+         }
+-        if wait_handshake(node, addr, timeout) {
++        let Ok(worker) = node.dial_seed(*addr) else { continue };
++        *attempted = true;
++        if wait_handshake(node, addr, timeout, &worker) {
+             return true;
+         }
+     }
+     false
+ }
+ 
+-fn wait_handshake(node: &Node, addr: &SocketAddr, timeout: Duration) -> bool {
++fn wait_handshake(node: &Node, addr: &SocketAddr, timeout: Duration, worker: &std::thread::JoinHandle<()>) -> bool {
+     let deadline = std::time::Instant::now() + timeout;
+-    let mut registered = false;
++
+     loop {
+         if node.peers.has_handshake(addr) {
+             return true;
+         }
+-        let connected = node.is_peer_connected(addr);
+-        if (registered && !connected) || std::time::Instant::now() >= deadline {
++        // A fast close can register and disappear between samples.
++        if worker.is_finished() || std::time::Instant::now() >= deadline {
+             return false;
+         }
+-        registered = connected;
+-        std::thread::sleep(Duration::from_millis(250));
++        std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(std::time::Instant::now())));
+     }
+ }
+ 
+@@ -604,13 +659,47 @@
+     crate::miners::write(writer, frame)
+ }
+ 
+-fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>) {
++fn finder_hello(s: &mut TcpStream) -> Option<([u8; 32], u8)> {
++    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
++    let mut header = [0; 5];
++    s.read_exact(&mut header).ok()?;
++    let len = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
++    if header[4] != MSG_HELLO || !(2..=256).contains(&len) {
++        return None;
++    }
++    let mut p = vec![0; len - 1];
++    s.read_exact(&mut p).ok()?;
++    let h = Hello::decode(&p).ok()?;
++    let (addr, worker) = h.name.split_once('.')?;
++    if h.version != frames::PROTOCOL_VERSION
++        || !addr.starts_with("neu1q")
++        || addr.len() != 63
++        || worker.is_empty()
++        || worker.len() > 32
++        || !worker.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
++    {
++        return None;
++    }
++    let key = nb_chain::address::decode_address("neu", addr).ok()?.lock_data;
++    if nb_chain::address::encode_address("neu", key) != addr {
++        return None;
++    }
++    s.set_read_timeout(None).ok()?;
++    Some((key, h.lane))
++}
++fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>, finder: bool) {
+     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+     let Some(lock) = node.miner_lock() else {
+         log.note(&format!(
+             "refused the miner {peer}: start the node with --miner-lock (the lock printed by `nb-wallet lock`)"
+         ));
+         return;
++    };
++    let (lock, lane) = if finder {
++        let Some(pair) = finder_hello(&mut stream) else { return };
++        pair
++    } else {
++        (lock, nb_work::ANY_LANE)
+     };
+     live.miner_joined();
+     log.miner_joined(&peer);
+@@ -626,7 +715,11 @@
+             return;
+         }
+     };
+-    let session = node.register_miner(writer.clone());
++    let session = if finder {
++        node.miners.add_for(writer.clone(), Some(lock), lane)
++    } else {
++        node.register_miner(writer.clone())
++    };
+     // Before the start of the network the session stays open without a job: the first one is pushed to it.
+     if let Some(wait) = node.job_wait(now()) {
+         log.note(&format!("the miner {peer} waits: {}", starts_in(wait)));
+@@ -660,6 +753,12 @@
+                 Ok(FrameOut::Message { msg_type, payload, consumed }) => {
+                     let payload = payload.to_vec();
+                     buf.drain(..consumed);
++                    if finder && matches!(msg_type, frames::MSG_URL_OK | nb_work::verify::MSG_VERIFY_OK) {
++                        continue;
++                    }
++                    if finder && !matches!(msg_type, MSG_SUBMIT | MSG_SHARE | frames::MSG_NEED) {
++                        break 'read;
++                    }
+                     match msg_type {
+                         MSG_HELLO => {
+                             if let Ok(h) = Hello::decode(&payload) {
+@@ -727,6 +826,9 @@
+                         },
+                         MSG_SHARE => {
+                             if let Ok(share) = ShareMsg::decode(&payload) {
++                                if finder && !node.pays(share.id, lock) {
++                                    continue;
++                                }
+                                 let _ = node.accept_share(share.id, &share.extranonce, share.time, share.nonce);
+                             }
+                         }
+@@ -741,13 +843,11 @@
+                                     continue;
+                                 }
+                             };
+-                            // Optional local policy. Keep the normal sibling handling by default.
+-                            let result = if std::env::var("NB_LOCAL_TIP_ONLY").as_deref() == Ok("1") {
+-                                node.submit_current_work(sub.id, &sub.extranonce, sub.time, sub.nonce)
+-                            } else {
+-                                node.accept_submit(sub.id, &sub.extranonce, sub.time, sub.nonce)
+-                            };
+-                            match result {
++                            if finder && !node.pays(sub.id, lock) {
++                                let _ = send(&writer, &ResultMsg { accepted: false, code: 1 }.encode());
++                                continue;
++                            }
++                            match node.submit_current_work(sub.id, &sub.extranonce, sub.time, sub.nonce) {
+                                 Ok(height) => {
+                                     let tip = hex(&node.tip_id());
+                                     let seconds = live.block_seen();
+@@ -797,6 +897,37 @@
+     }
+ 
+     #[test]
++    fn local_relay_intervals_are_explicit_and_bounded() {
++        let rules = "127.0.0.1:17351=900,127.0.0.1:17352=900,127.0.0.1:17354=180,192.0.2.1:1234=30";
++        for (port, secs) in [(17351, 900), (17352, 900), (17354, 180)] {
++            assert_eq!(relay_interval(&format!("127.0.0.1:{port}"), rules), Some(Duration::from_secs(secs)));
++        }
++        for target in ["127.0.0.1:17350", "127.0.0.1:17353", "192.0.2.1:1234", "example.com:7350"] {
++            assert_eq!(relay_interval(target, rules), None);
++        }
++        for bad in ["", "0", "3601", "bad"] {
++            assert_eq!(relay_interval("127.0.0.1:99", &format!("127.0.0.1:99={bad}")), None);
++        }
++    }
++
++    #[test]
++    fn closed_seed_falls_through_without_waiting_for_timeout() {
++        let dir = std::env::temp_dir().join(format!("nb-closed-{}", std::process::id()));
++        let client = Node::open(NodeConfig::new(crate::regtest(), dir.join("client"))).unwrap();
++        let first = TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = first.local_addr().unwrap();
++        let closer = std::thread::spawn(move || drop(first.accept().unwrap()));
++        let worker = client.dial_seed(addr).unwrap();
++        closer.join().unwrap();
++        let start = std::time::Instant::now();
++        assert!(!wait_handshake(&client, &addr, Duration::from_secs(5), &worker));
++        println!("closed seed elapsed {:?}", start.elapsed());
++        assert!(start.elapsed() < Duration::from_secs(2));
++        drop(client);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[test]
+     fn a_tcp_only_seed_does_not_hide_a_working_alternate() {
+         let dir = std::env::temp_dir().join(format!("nb-seed-fallback-{}", std::process::id()));
+         std::fs::create_dir(&dir).unwrap();
+@@ -806,9 +937,19 @@
+         let first = silent.local_addr().unwrap();
+         let second = server.start_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+         // The first listener completes TCP but never exchanges protocol messages.
+-        assert!(!dial_seed_addresses(&client, &[first], Duration::from_millis(750)), "TCP alone is not ready");
++        let mut attempted = false;
++        assert!(
++            !dial_seed_addresses(&client, &[first], Duration::from_millis(750), &mut attempted),
++            "TCP alone is not ready"
++        );
++        assert!(attempted);
+         assert!(client.is_peer_connected(&first), "the pending session should still exist");
+-        assert!(dial_seed_addresses(&client, &[first, second.addr], Duration::from_secs(5)));
++        attempted = false;
++        assert!(dial_seed_addresses(&client, &[first, second.addr], Duration::from_secs(5), &mut attempted));
++        assert!(attempted);
++        attempted = false;
++        assert!(dial_seed_addresses(&client, &[second.addr], Duration::from_secs(5), &mut attempted));
++        assert!(!attempted, "an existing handshake does not start a new cooldown");
+         assert!(client.peer_info().iter().any(|p| p.address == second.addr.to_string() && p.handshake));
+         assert_eq!(client.peer_count(), 2, "do not redial the pending session");
+         client.set_network_active(false);
+--- main/node/crates/nb-node/src/miners.rs
++++ deployed-build-source/node/crates/nb-node/src/miners.rs
+@@ -15,11 +15,13 @@
+ 
+ #[derive(Clone)]
+ struct Session {
++    payout: Option<[u8; 32]>,
+     writer: MinerWriter,
+     /// The lane the miner asked for in `Hello`, or `ANY_LANE`.
+     lane: u8,
+     /// The model and bound sum the session holds (what was last sent to it).
+     have: Have,
++    revision: u64,
+ }
+ 
+ /// What a miner session holds: the weights id of its model and the root of its bound sum. They are tracked apart: a
+@@ -38,11 +40,16 @@
+ #[derive(Default)]
+ pub struct FramesCache {
+     model: FramesSlot,
+-    delta: FramesSlot,
++    delta: Mutex<Option<DeltaEntry>>,
++    next_delta: Mutex<Option<DeltaEntry>>,
++    next_bind: FramesSlot,
++    prepared: Mutex<Option<[u8; 32]>>,
+     bind: FramesSlot,
+ }
+ 
+ /// One cached entry: the id it was built for and its frames.
++type DeltaEntry = (([u8; 32], [u8; 32], u32), Arc<Vec<u8>>);
++pub(crate) type Parts = Vec<Arc<Vec<u8>>>;
+ type FramesSlot = Mutex<Option<([u8; 32], Arc<Vec<u8>>)>>;
+ 
+ fn cached(slot: &FramesSlot, id: [u8; 32], build: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
+@@ -60,6 +67,9 @@
+ }
+ 
+ impl FramesCache {
++    pub(crate) fn claim(&self, id: [u8; 32]) -> bool {
++        self.prepared.lock().unwrap_or_else(|e| e.into_inner()).replace(id) != Some(id)
++    }
+     /// The whole model `m` (weights id `id`).
+     pub fn model(&self, m: &nb_pow::neuralhash::State, id: [u8; 32]) -> Arc<Vec<u8>> {
+         cached(&self.model, id, |out| {
+@@ -70,21 +80,48 @@
+ 
+     /// The coded update of `p`'s step, which leads to the model with weights id `to` (`p.stepped`).
+     pub fn delta(&self, p: &nb_chain::BlockState, to: [u8; 32]) -> Arc<Vec<u8>> {
+-        cached(&self.delta, to, |out| {
++        let key = (p.weights_id, to, p.steps);
++        let mut current = self.delta.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((_, f)) = current.as_ref().filter(|(k, _)| *k == key) {
++            return f.clone();
++        }
++        let prepared = self.next_delta.lock().unwrap_or_else(|e| e.into_inner());
++        let f = prepared.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
++        drop(prepared);
++        let frames = f.unwrap_or_else(|| {
+             let d = nb_work::frames::Delta::of(&p.model, &p.stepped, p.steps);
+-            nb_work::frames::delta_frames_into(&d, out);
+-            // The whole model's frames: 3 bytes per weight (W16 and u_last) plus their small heads.
+-            let whole: usize = p.stepped.profile().tensors().iter().map(|t| 3 * t.len()).sum();
+-            crate::node::trace_work(&format!(
+-                "frames size: coded update {} bytes, whole model {} bytes",
+-                out.len(),
+-                whole
+-            ));
+-        })
++            let mut v = Vec::new();
++            nb_work::frames::delta_frames_into(&d, &mut v);
++            Arc::new(v)
++        });
++        *current = Some((key, frames.clone()));
++        frames
++    }
++
++    // The validated parent determines a child's weights and bound sum. Only prepare bytes.
++    // Never construct the child job, select a payout, or issue work ahead of validation.
++    pub(crate) fn prepare(&self, p: &nb_chain::BlockState) {
++        p.prepare_next_identity();
++        if !Arc::ptr_eq(&p.model, &p.stepped) && Arc::ptr_eq(&p.next, &p.stepped) {
++            let d = nb_work::frames::Delta::of(&p.model, &p.stepped, p.steps);
++            let mut v = Vec::new();
++            nb_work::frames::delta_frames_into(&d, &mut v);
++            *self.next_delta.lock().unwrap_or_else(|e| e.into_inner()) = Some(((d.from, d.to, d.hprime), Arc::new(v)));
++        }
++        if p.bind_next.root != [0; 32] && p.bind_next.root != p.bind.root {
++            let mut v = Vec::new();
++            nb_work::frames::bind_frames_into(&p.bsum_next, &mut v);
++            *self.next_bind.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.bind_next.root, Arc::new(v)));
++        }
+     }
+ 
+     /// The bound sum `s` (root `root`), packed.
+     pub fn bind(&self, s: &nb_pow::neuralhash::bind::BoundSum, root: [u8; 32]) -> Arc<Vec<u8>> {
++        if let Some((_, v)) =
++            self.next_bind.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == root)
++        {
++            return v.clone();
++        }
+         cached(&self.bind, root, |out| {
+             nb_work::frames::bind_frames_into(s, out);
+             let raw = s.entries().len() * 4;
+@@ -113,8 +150,14 @@
+ 
+     /// Registers one session (any lane, no model yet); the id unregisters it when the session ends.
+     pub fn add(&self, writer: MinerWriter) -> u64 {
++        self.add_for(writer, None, ANY_LANE)
++    }
++    pub(crate) fn add_for(&self, writer: MinerWriter, payout: Option<[u8; 32]>, lane: u8) -> u64 {
+         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+-        self.sessions.lock().expect("miner lock").insert(id, Session { writer, lane: ANY_LANE, have: Have::default() });
++        self.sessions
++            .lock()
++            .expect("miner lock")
++            .insert(id, Session { writer, payout, lane, have: Have::default(), revision: 0 });
+         id
+     }
+ 
+@@ -160,10 +203,21 @@
+         lanes: usize,
+         blocked: Option<u8>,
+         only: Option<u64>,
+-        make: impl Fn(u8, Have) -> Option<(Vec<u8>, Have)>,
+-        fresh: impl Fn() -> bool,
++        make: impl Fn(u8, Have, Option<[u8; 32]>) -> Option<(Vec<u8>, Have)>,
++        fresh: impl Fn() -> bool + Sync,
+     ) -> io::Result<()> {
+-        let sessions: Vec<(u64, Session)> = self
++        self.push_shared(lanes, blocked, only, |l, h, p| make(l, h, p).map(|(v, w)| (vec![Arc::new(v)], w)), fresh)
++    }
++
++    pub(crate) fn push_shared(
++        &self,
++        lanes: usize,
++        blocked: Option<u8>,
++        only: Option<u64>,
++        make: impl Fn(u8, Have, Option<[u8; 32]>) -> Option<(Parts, Have)>,
++        fresh: impl Fn() -> bool + Sync,
++    ) -> io::Result<()> {
++        let mut sessions: Vec<(u64, Session)> = self
+             .sessions
+             .lock()
+             .expect("miner lock")
+@@ -172,42 +226,59 @@
+             .map(|(id, s)| (*id, s.clone()))
+             .collect();
+         let mut result = Ok(());
+-        for (id, s) in sessions {
+-            let Some((frames, weights)) = make(Self::lane_of(id, &s, lanes, blocked), s.have) else {
+-                // No job on the new tip yet: stop the session's old one, which could only find side blocks. Not an
+-                // error of the session: the work service closed a miner's session when this came back as one (a test run:
+-                // after invalidateblock, "submission rejected code 4", then the session closed and the miner exited).
+-                let _ = write(&s.writer, &nb_work::frame(nb_work::MSG_STOP, &[]));
+-                crate::node::trace_work(&format!("stop sent to miner session {id}: no job on the new tip yet"));
+-                continue;
+-            };
+-            // The job is checked again with the session's writer held, right before its frames go out: a job made on a
+-            // tip that has moved since (its frames take seconds at S6, and a push waits for the one before it) is not
+-            // sent. The push for the new tip follows.
+-            let written = {
+-                let mut stream = s.writer.lock().expect("miner writer");
+-                if !fresh() {
+-                    crate::node::trace_work(&format!("job not sent to miner session {id}: the tip moved"));
+-                    continue;
+-                }
+-                let r = stream.write_all(&frames).and_then(|()| stream.flush());
+-                if r.is_err() {
+-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+-                }
+-                r
+-            };
+-            match written {
+-                Ok(()) => {
+-                    crate::node::trace_work(&format!("job written to miner session {id}: {} bytes", frames.len()));
+-                    if let Some(s) = self.sessions.lock().expect("miner lock").get_mut(&id) {
+-                        s.have = weights;
++        // Start incremental clients before a reconnect can trigger a full model encode.
++        // Stable within each group, and no clients skipped.
++        sessions.sort_by_key(|(_, s)| s.have.model.is_none());
++        // Serialize template creation, then overlap bounded socket writes. A writer holds
++        // the session mutex across all parts so a result cannot split a protocol frame.
++        for group in sessions.chunks(8) {
++            std::thread::scope(|scope| {
++                let mut handles = Vec::new();
++                for (id, s) in group {
++                    let packet = make(Self::lane_of(*id, s, lanes, blocked), s.have, s.payout);
++                    let fresh = &fresh;
++                    let send = move || -> io::Result<()> {
++                        let Some((parts, weights)) = packet.as_ref() else {
++                            let _ = write(&s.writer, &nb_work::frame(nb_work::MSG_STOP, &[]));
++                            return Ok(());
++                        };
++                        let mut stream = s.writer.lock().expect("miner writer");
++                        if !fresh() {
++                            return Ok(());
++                        }
++                        let result = parts.iter().try_for_each(|f| stream.write_all(f)).and_then(|_| stream.flush());
++                        if result.is_err() {
++                            let _ = stream.shutdown(std::net::Shutdown::Both);
++                        }
++                        drop(stream);
++                        result?;
++                        if let Some(actual) = self.sessions.lock().expect("miner lock").get_mut(id)
++                            && actual.revision == s.revision
++                        {
++                            actual.have = *weights;
++                        }
++                        Ok(())
++                    };
++                    if group.len() == 1 {
++                        if let Err(e) = send() {
++                            result = Err(e)
++                        }
++                    } else {
++                        match std::thread::Builder::new().name("nb-deliver".into()).spawn_scoped(scope, send) {
++                            Ok(h) => handles.push(h),
++                            Err(e) => {
++                                let _ = s.writer.lock().expect("miner writer").shutdown(std::net::Shutdown::Both);
++                                result = Err(e)
++                            }
++                        }
+                     }
+                 }
+-                Err(e) => {
+-                    crate::node::trace_work(&format!("job write to miner session {id} failed: {e}"));
+-                    result = Err(e)
++                for h in handles {
++                    if let Err(e) = h.join().expect("delivery worker") {
++                        result = Err(e)
++                    }
+                 }
+-            }
++            });
+         }
+         result
+     }
+@@ -216,6 +287,7 @@
+     /// bound sum it was sent, so the next job carries the whole one again.
+     pub fn need(&self, id: u64, kind: u8) {
+         if let Some(s) = self.sessions.lock().expect("miner lock").get_mut(&id) {
++            s.revision = s.revision.wrapping_add(1);
+             if kind == nb_work::frames::SEED_BIND {
+                 s.have.bind = None;
+             } else {
+@@ -308,8 +380,8 @@
+     fn any_lane_miners_avoid_a_blocked_lane() {
+         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+         let w = || Arc::new(Mutex::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap()));
+-        let any = Session { writer: w(), lane: ANY_LANE, have: Have::default() };
+-        let pinned = Session { writer: w(), lane: 0, have: Have::default() };
++        let any = Session { payout: None, writer: w(), lane: ANY_LANE, have: Have::default(), revision: 0 };
++        let pinned = Session { payout: None, writer: w(), lane: 0, have: Have::default(), revision: 0 };
+         assert_eq!(MinerSet::lane_of(4, &any, 2, None), 0);
+         assert_eq!(MinerSet::lane_of(4, &any, 2, Some(0)), 1);
+         assert_eq!(MinerSet::lane_of(5, &any, 2, Some(0)), 1);
+@@ -318,3 +390,99 @@
+         assert_eq!(MinerSet::lane_of(4, &any, 1, Some(0)), 0, "one lane: the rule does not apply");
+     }
+ }
++
++#[cfg(test)]
++mod delivery_measure {
++    use super::*;
++    use std::{
++        io::Read,
++        net::TcpListener,
++        time::{Duration, Instant},
++    };
++    #[test]
++    fn warm_session_gets_job_before_cold_encode() {
++        let set = MinerSet::new();
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let mut readers = Vec::new();
++        for i in 0..2u8 {
++            let w = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++            let r = listener.accept().unwrap().0;
++            r.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
++            readers.push(r);
++            let id = set.add_for(Arc::new(Mutex::new(w)), Some([i; 32]), 0);
++            if i == 1 { set.sessions.lock().unwrap().get_mut(&id).unwrap().have.model = Some([2;32]); }
++        }
++        set.push_shared(1,None,None,|_,have,p| {
++            if have.model.is_none() {
++                let mut b = [0];
++                (&readers[1]).read_exact(&mut b).unwrap();
++                assert_eq!(b,[1]);
++            }
++            Some((vec![Arc::new(vec![p.unwrap()[0]])],have))
++        },||true).unwrap();
++        let mut b = [1];
++        readers[0].read_exact(&mut b).unwrap();
++        assert_eq!(b,[0]);
++    }
++
++    #[test]
++    fn seven_clients() {
++        let set = MinerSet::new();
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let shared = Arc::new(vec![42u8; 16 * 1024 * 1024]);
++        let mut readers = vec![];
++        for i in 0..7u8 {
++            let w = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++            let (mut r, _) = listener.accept().unwrap();
++            r.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++            set.add_for(Arc::new(Mutex::new(w)), Some([i; 32]), 0);
++            let mut data = vec![0; shared.len() + 1];
++            readers.push(std::thread::spawn(move || {
++                if i == 0 {
++                    std::thread::sleep(Duration::from_millis(300));
++                }
++                r.read_exact(&mut data).unwrap();
++                let end = Instant::now();
++                assert_eq!(data.pop(), Some(i));
++                assert!(data.iter().all(|&x| x == 42));
++                end
++            }));
++        }
++        let start = Instant::now();
++        set.push_shared(
++            1,
++            None,
++            None,
++            |_, _, p| {
++                let data = vec![shared.clone(), Arc::new(vec![p.unwrap()[0]])];
++                Some((data, Have::default()))
++            },
++            || true,
++        )
++        .unwrap();
++        let times: Vec<_> = readers.into_iter().map(|t| t.join().unwrap().duration_since(start).as_millis()).collect();
++        println!("arrival_ms {times:?}");
++    }
++}
++
++#[test]
++fn prepared_payload_is_identical_to_on_demand_encoding() {
++    use nb_chain::demo;
++    let mut state = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
++    let mut pending = vec![];
++    for _ in 0..3 {
++        let (b, more) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
++        state.connect_block(&b).unwrap();
++        pending = more;
++    }
++    let st = state.tip_state();
++    let warm = FramesCache::default();
++    let cold = FramesCache::default();
++    warm.prepare(&st);
++    assert!(warm.next_delta.lock().unwrap().is_some());
++    assert!(warm.next_bind.lock().unwrap().is_some());
++    let to = st.stepped.weights_id();
++    assert_eq!(warm.delta(&st, to), cold.delta(&st, to));
++    assert_eq!(warm.bind(&st.bsum_next, st.bind_next.root), cold.bind(&st.bsum_next, st.bind_next.root));
++    assert_eq!(warm.bind(&st.bsum, st.bind.root), cold.bind(&st.bsum, st.bind.root));
++}
+--- main/node/crates/nb-node/src/node.rs
++++ deployed-build-source/node/crates/nb-node/src/node.rs
+@@ -188,6 +188,7 @@
+     pub(crate) miners: Arc<MinerSet>,
+     /// Unix time of the last job push; held while a push runs, so pushes reach the miners in the order they were made.
+     pub(crate) job_push: Arc<Mutex<u64>>,
++    // Only applies to our own work sockets. Peer block validation is unchanged.
+     work_submit: Arc<Mutex<()>>,
+     pub(crate) network: NetworkParams,
+     pub(crate) verify_pow: bool,
+@@ -762,13 +763,14 @@
+     pub fn send_job_to(&self, session: u64, miner_lock: [u8; 32]) -> std::io::Result<()> {
+         let (lanes, blocked) = self.lanes_for_jobs();
+         let tip = self.tip_id();
+-        self.miners.push_jobs(
++        self.miners.push_shared(
+             lanes,
+             blocked,
+             Some(session),
+-            |lane, have| {
++            |lane, have, payout| {
++                let miner_lock = payout.unwrap_or(miner_lock);
+                 let id = self.current_job(miner_lock, lane, now()).ok()?;
+-                self.work_frames(id, have)
++                self.work_parts(id, have)
+             },
+             || self.job_fresh(&tip),
+         )
+@@ -1025,7 +1027,15 @@
+         crate::mem::trim();
+         trace_rss(&format!("block {} at height {height}: checked", short(&id)));
+         if !self.is_ledger() {
+-            self.after_block_checked(&block, height, &keys, unseen, states.1.clone(), checked_at.elapsed());
++            let elapsed = checked_at.elapsed();
++            if elapsed.as_millis() >= 100 {
++                eprintln!(
++                    "nb-node: validation height {height} shares {} elapsed {} ms",
++                    block.shares.len(),
++                    elapsed.as_millis()
++                );
++            }
++            self.after_block_checked(&block, height, &keys, unseen, states.1.clone(), elapsed);
+         }
+ 
+         // Another thread may have accepted the same block while the lock was free.
+@@ -1379,6 +1389,9 @@
+     }
+ 
+     /// Job `id`'s parent, height and number of listed shares (monitoring and tests).
++    pub(crate) fn pays(&self, id: u64, lock: [u8; 32]) -> bool {
++        self.lock_inner().work.job(id).is_some_and(|t| t.txs[0].outputs[0].lock_data == lock)
++    }
+     pub fn job_summary(&self, id: u64) -> Option<([u8; 32], u32, usize)> {
+         let inner = self.lock_inner();
+         inner.work.job(id).map(|t| (t.job.parent, t.job.height, t.shares.len()))
+@@ -1510,6 +1523,16 @@
+     /// the whole model. The bound sum: nothing when held or empty, else its frames, packed (`bind_frames_into`). Sending
+     /// the whole model and the raw sum would cost 483 MB per tip at P6, about 1.1 GB at S6.
+     pub fn work_frames(&self, id: u64, have: Have) -> Option<(Vec<u8>, Have)> {
++        self.work_parts(id, have).map(|(parts, held)| {
++            let mut all = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
++            for part in parts {
++                all.extend_from_slice(&part)
++            }
++            (all, held)
++        })
++    }
++
++    fn work_parts(&self, id: u64, have: Have) -> Option<(crate::miners::Parts, Have)> {
+         // Under the lock only the job and shared references to its state and its parent's; the frames are built after.
+         let (job, weights_id, bind_root, on, parent) = {
+             let inner = self.lock_inner();
+@@ -1529,19 +1552,19 @@
+                     && !Arc::ptr_eq(&p.stepped, &p.model)
+             });
+             match base {
+-                Some(p) => frames.extend_from_slice(&self.frames_cache.delta(&p, weights_id)),
+-                None => frames.extend_from_slice(&self.frames_cache.model(&on.model, weights_id)),
++                Some(p) => frames.push(self.frames_cache.delta(&p, weights_id)),
++                None => frames.push(self.frames_cache.model(&on.model, weights_id)),
+             }
+             now.model = Some(weights_id);
+         }
+         if bind_root != [0; 32] && have.bind != Some(bind_root) {
+-            frames.extend_from_slice(&self.frames_cache.bind(&on.bsum, bind_root));
++            frames.push(self.frames_cache.bind(&on.bsum, bind_root));
+             now.bind = Some(bind_root);
+         }
+         if !frames.is_empty() {
+-            trace_rss(&format!("work frames built ({} bytes)", frames.len()));
+-        }
+-        frames.extend_from_slice(&job);
++            trace_rss(&format!("work frames built ({} bytes)", frames.iter().map(|f| f.len()).sum::<usize>()));
++        }
++        frames.push(Arc::new(job));
+         Some((frames, now))
+     }
+ 
+@@ -1609,20 +1632,22 @@
+             return;
+         }
+         let (lanes, blocked) = self.lanes_for_jobs();
+-        let r = self.miners.push_jobs(
++        let started = std::time::Instant::now();
++        let r = self.miners.push_shared(
+             lanes,
+             blocked,
+             None,
+-            |lane, have: Have| {
++            |lane, have: Have, payout| {
++                let lock = payout.unwrap_or(lock);
+                 let id = self.make_job(lock, lane, now()).ok()?;
+-                let out = self.work_frames(id, have);
++                let out = self.work_parts(id, have);
+                 let data = self.lock_inner().work.job(id).map(|t| t.job.dataset_id).unwrap_or_default();
+                 trace_work(&format!(
+                     "job pushed: height {}, tip {}, lane {lane}, data {}, {} bytes{}",
+                     height + 1,
+                     short(&tip),
+                     short(&data),
+-                    out.as_ref().map_or(0, |(f, _)| f.len()),
++                    out.as_ref().map_or(0, |(f, _)| f.iter().map(|v| v.len()).sum::<usize>()),
+                     match out.as_ref().map(|(_, now)| (now.model != have.model, now.bind != have.bind)) {
+                         Some((true, true)) => " with the model and the bound sum",
+                         Some((true, false)) => " with the model",
+@@ -1639,6 +1664,34 @@
+                 "job push on tip {} (height {height}): a write failed (the session closes)",
+                 short(&tip)
+             ));
++        }
++        if started.elapsed().as_millis() >= 100 {
++            eprintln!(
++                "nb-node: dispatch height {height} sessions {} elapsed {} ms",
++                self.miner_count(),
++                started.elapsed().as_millis()
++            );
++        }
++        // Deliberately keep queued references weak; superseded work cannot pin old models.
++        let current = {
++            let inner = self.lock_inner();
++            (inner.state.tip_id() == tip).then(|| inner.state.tip_state())
++        };
++        if let Some(st) = current {
++            if st.model.profile().active_params() > 1_000_000 && !st.next_pending && self.frames_cache.claim(tip) {
++                let weak = Arc::downgrade(&st);
++                let node = self.clone();
++                crate::mem::on_worker(
++                    "frame-prep",
++                    Box::new(move || {
++                        if let Some(st) = weak.upgrade()
++                            && node.tip_id() == tip
++                        {
++                            node.frames_cache.prepare(&st);
++                        }
++                    }),
++                );
++            }
+         }
+         // The frames (up to 1.1 GB at S6 when the weights changed) are freed.
+         crate::mem::trim();
+--- main/node/crates/nb-node/src/p2p.rs
++++ deployed-build-source/node/crates/nb-node/src/p2p.rs
+@@ -664,22 +664,26 @@
+     /// hands it to a peer thread. Returns an error when the connection fails
+     /// or the peer is banned.
+     pub fn connect_peer(&self, addr: SocketAddr) -> io::Result<()> {
+-        self.dial(addr, false, false)
++        self.dial_seed(addr).map(drop)
+     }
+ 
+     /// As `connect_peer`, for a block-only session (`SERVICE_BLOCK_ONLY`): blocks only, no transactions, shares or
+     /// addresses. Such peers are hard to see from outside and keep the node on the real chain if its other peers lie.
+     pub fn connect_block_only(&self, addr: SocketAddr) -> io::Result<()> {
+-        self.dial(addr, false, true)
++        self.dial(addr, false, true).map(drop)
+     }
+ 
+     /// Dials an address for a handshake only: the session ends after `verack`, which marks the address good
+     /// in the address book.
+     pub fn probe_peer(&self, addr: SocketAddr) -> io::Result<()> {
+-        self.dial(addr, true, false)
+-    }
+-
+-    fn dial(&self, addr: SocketAddr, probe: bool, block_only: bool) -> io::Result<()> {
++        self.dial(addr, true, false).map(drop)
++    }
++
++    pub(crate) fn dial_seed(&self, addr: SocketAddr) -> io::Result<thread::JoinHandle<()>> {
++        self.dial(addr, false, false)
++    }
++
++    fn dial(&self, addr: SocketAddr, probe: bool, block_only: bool) -> io::Result<thread::JoinHandle<()>> {
+         if self.is_banned(addr.ip()) {
+             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the peer is banned"));
+         }
+@@ -688,8 +692,7 @@
+         }
+         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+         let node = self.clone();
+-        thread::spawn(move || serve_peer(node, stream, false, probe, block_only, addr));
+-        Ok(())
++        thread::Builder::new().spawn(move || serve_peer(node, stream, false, probe, block_only, addr))
+     }
+ }
+ 
+@@ -1275,35 +1278,31 @@
+     },
+ }
+ 
+-// Optional policy for one operator-controlled loopback relay. A peer's advertised
+-// height alone never selects the extra budget. Invalid or absent settings opt out.
+-fn catchup_rate(inbound: bool, peer: SocketAddr, relay: &str, rate: &str) -> Option<std::num::NonZeroU32> {
+-    if inbound || !peer.ip().is_loopback() || relay.parse::<SocketAddr>().ok()? != peer {
+-        return None;
+-    }
+-    rate.parse().ok()
+-}
+-
+-fn historical_extension(parent_is_tip: bool, remote: u32, local: u32) -> bool {
+-    parent_is_tip && remote.saturating_sub(local) > 5
++// Local resource policy only. Allow an explicitly configured outbound loopback
++// relay a faster refill for historical extensions. No change to consensus checks.
++fn sync_relay(inbound: bool, addr: SocketAddr, routes: &str) -> bool {
++    !inbound && addr.ip().is_loopback() && routes.split(',').any(|s| s.parse::<SocketAddr>() == Ok(addr))
++}
++
++fn fast_history(relay: bool, extends_tip: bool, remote: u32, local: u32) -> bool {
++    relay && extends_tip && remote.saturating_sub(local) > 5
+ }
+ 
+ #[test]
+-fn catchup_scope() {
+-    let relay = "127.0.0.1:12345";
+-    let addr = relay.parse().unwrap();
+-    assert_eq!(catchup_rate(false, addr, relay, "50").unwrap().get(), 50);
+-    assert!(catchup_rate(true, addr, relay, "50").is_none());
+-    assert!(catchup_rate(false, addr, "", "50").is_none());
+-    assert!(catchup_rate(false, addr, relay, "0").is_none());
+-    assert!(catchup_rate(false, addr, relay, "").is_none());
+-    assert!(catchup_rate(false, addr, "127.0.0.1:12346", "50").is_none());
+-    let public = "192.0.2.1:12345";
+-    assert!(catchup_rate(false, public.parse().unwrap(), public, "50").is_none());
+-    assert!(historical_extension(true, 16, 10));
+-    assert!(!historical_extension(true, 15, 10));
+-    assert!(!historical_extension(true, 1, 10));
+-    assert!(!historical_extension(false, 16, 10));
++fn history_scope() {
++    let route = "127.0.0.1:17353";
++    let addr = route.parse().unwrap();
++    assert!(sync_relay(false, addr, route));
++    assert!(!sync_relay(true, addr, route));
++    assert!(!sync_relay(false, addr, ""));
++    assert!(!sync_relay(false, addr, "127.0.0.1:17350"));
++    let public = "192.0.2.1:7350";
++    assert!(!sync_relay(false, public.parse().unwrap(), public));
++    assert!(fast_history(true, true, 332, 230));
++    assert!(!fast_history(true, true, 332, 327));
++    assert!(!fast_history(true, true, 332, 333));
++    assert!(!fast_history(false, true, 332, 230));
++    assert!(!fast_history(true, false, 332, 230));
+ }
+ 
+ /// A full node's block and share checks for one session, in arrival order on one thread, under the session's budget
+@@ -1316,16 +1315,15 @@
+     peer_addr: SocketAddr,
+     inbound: bool,
+ ) -> std::sync::mpsc::SyncSender<Check> {
++    let relay = sync_relay(inbound, peer_addr, &std::env::var("NB_SYNC_RELAYS").unwrap_or_default());
+     let (tx, rx) = std::sync::mpsc::sync_channel::<Check>(CHECK_QUEUE);
+     thread::spawn(move || {
+-        let mut history = catchup_rate(
+-            inbound,
+-            peer_addr,
+-            &std::env::var("NB_CATCHUP_RELAY").unwrap_or_default(),
+-            &std::env::var("NB_CATCHUP_ATTEMPTS_PER_SEC").unwrap_or_default(),
+-        )
+-        .map(|rate| TokenBucket::new(rate, Instant::now()));
+         let mut budget = TokenBucket::per_window(node.peer_budget(), crate::budget::BUDGET_WINDOW, Instant::now());
++        // Separate bounded bucket. At most 4,004 attempts in a burst, then 100/s.
++        let mut history = TokenBucket::per_window(
++            std::num::NonZeroU32::new(4004).unwrap(), Duration::from_millis(40040), Instant::now(),
++        );
++        let mut catching_up = false;
+         // The tip of this node when it last answered a block without a known parent.
+         let mut orphan_tip: Option<[u8; 32]> = None;
+         // `NB_CHECK_DELAY_MS`: a pause before each check, for tests and drills that need a check as slow as a replay
+@@ -1340,16 +1338,14 @@
+             match job {
+                 Check::Block { block, solicited, in_batch, full_peer } => {
+                     let mut ask_more = false;
+-                    let bucket = history
+-                        .as_mut()
+-                        .filter(|_| {
+-                            historical_extension(
+-                                block.header.parent == node.tip_id(),
+-                                node.peers.height_of(peer_id),
+-                                node.height(),
+-                            )
+-                        })
+-                        .unwrap_or(&mut budget);
++                    let fast = relay && fast_history(
++                        relay, block.header.parent == node.tip_id(), node.peers.height_of(peer_id), node.height(),
++                    );
++                    if fast != catching_up {
++                        eprintln!("nb-node: historical block refill on peer {peer_id}: {fast}");
++                        catching_up = fast;
++                    }
++                    let bucket = if fast { &mut history } else { &mut budget };
+                     match node.accept_block_from(block, Some(bucket)) {
+                         Ok(BlockOutcome::Connected { .. }) | Ok(BlockOutcome::Reorged { .. }) => {
+                             let height = node.height();
+--- main/node/crates/nb-node/src/shares.rs
++++ deployed-build-source/node/crates/nb-node/src/shares.rs
+@@ -30,8 +30,8 @@
+             let mut inner = self.lock_inner();
+             let NodeInner { state, mempool, work, .. } = &mut *inner;
+             match work.current(&state.tip_id(), lane, now, crate::node::JOB_REFRESH_SECS) {
+-                Some(id) => Ok(id),
+-                None => work.make_job(state, mempool, miner_lock, lane, now),
++                Some(id) if work.job(id).is_some_and(|t| t.txs[0].outputs[0].lock_data == miner_lock) => Ok(id),
++                _ => work.make_job(state, mempool, miner_lock, lane, now),
+             }
+         };
+         self.compute_wanted_commitment();
+--- main/node/crates/nb-node/src/startup.rs
++++ deployed-build-source/node/crates/nb-node/src/startup.rs
+@@ -13,6 +13,7 @@
+ use std::io::{BufReader, BufWriter};
+ use std::path::Path;
+ use std::sync::Mutex;
++#[cfg(unix)]
+ use std::sync::atomic::Ordering;
+ 
+ use nb_chain::Block;
+@@ -359,13 +360,12 @@
+         {
+             // Order was assigned under the chain lock. WRITING also serializes
+             // shutdown and reorg saves and drops any superseded snapshot.
+-            crate::mem::on_worker(
+-                "snapshot",
+-                Box::new(move || {
+-                    let _slot = slot;
+-                    write_snapshot_file(&dir, &snap, order);
+-                }),
+-            );
++            crate::mem::on_worker("snapshot", Box::new(move || {
++                let _slot = slot;
++                let started = std::time::Instant::now();
++                write_snapshot_file(&dir, &snap, order);
++                eprintln!("nb-node: background checkpoint {height} returned in {:?}", started.elapsed());
++            }));
+         } else {
+             write_snapshot_file(&dir, &snap, order);
+         }
+@@ -406,11 +406,6 @@
+         let anchors: Vec<std::net::SocketAddr> = node.peers.outbound().into_iter().map(|(addr, _)| addr).collect();
+         node.address_book().save_anchors(&anchors);
+         let inner = node.lock_inner();
+-        // A periodic write can still be running even between checkpoint heights.
+-        // It owns its data and never needs the chain lock.
+-        while SNAPSHOT_BUSY.load(Ordering::Acquire) {
+-            std::thread::sleep(std::time::Duration::from_millis(25));
+-        }
+         write_state_tip(inner.store.dir(), &inner.state);
+         std::process::exit(0);
+     });
+--- main/node/crates/nb-node/tests/p2p_sync.rs
++++ deployed-build-source/node/crates/nb-node/tests/p2p_sync.rs
+@@ -162,6 +162,7 @@
+     silent.write_all(&encode_message(magic, "version", &version).unwrap()).unwrap();
+     silent.write_all(&encode_message(magic, "verack", &[]).unwrap()).unwrap();
+     let ask = encode_message(magic, "getheaders", &locator).unwrap();
++    let stop = silent.try_clone().expect("clone silent socket");
+     let flood = std::thread::spawn(move || while silent.write_all(&ask).is_ok() {});
+     assert!(wait_for(|| a.peer_info().iter().any(|p| p.handshake), 15));
+ 
+@@ -178,6 +179,7 @@
+     drop(handle);
+     drop(a);
+     drop(b);
++    let _ = stop.shutdown(std::net::Shutdown::Both);
+     let _ = flood.join();
+     let _ = std::fs::remove_dir_all(&dir_a);
+     let _ = std::fs::remove_dir_all(&dir_b);
+--- main/node/crates/nb-node/tests/reorg_memory.rs
++++ deployed-build-source/node/crates/nb-node/tests/reorg_memory.rs
+@@ -92,3 +92,24 @@
+     drop(node);
+     let _ = std::fs::remove_dir_all(&dir);
+ }
++
++#[test]
++fn work_socket_serializes_and_rechecks_winners() {
++ let dir=temp_dir("serial");
++ let n=open(&dir);
++ let id=n.make_job(demo::MINER_LOCK,0,nb_node::node::now()).unwrap();
++ let j=job_of(&n,id);
++ let time=j.time_start;
++ assert_eq!(n.submit_current_work(id,&[],time,1),Err(1));
++ let sync=std::sync::Arc::new(std::sync::Barrier::new(6));
++ let before=n.side_states(&[0;32]).0;
++ let all:Vec<_>=(0..6).map(|i| {
++    let node=n.clone();let wait=sync.clone();let e=vec![i;j.extranonce_size as usize];
++    std::thread::spawn(move||{wait.wait();node.submit_current_work(id,&e,time,1)})
++ }).collect();
++ let results:Vec<_>=all.into_iter().map(|t|t.join().unwrap()).collect();
++ assert_eq!(results.iter().filter(|v|**v==Ok(1)).count(),1);
++ assert_eq!(results.iter().filter(|v|**v==Err(3)).count(),5);
++ assert_eq!(n.side_states(&[0;32]).0,before);
++ drop(n);let _=std::fs::remove_dir_all(dir);
++}
+--- main/node/crates/nb-node/tests/work_service.rs
++++ deployed-build-source/node/crates/nb-node/tests/work_service.rs
+@@ -380,25 +380,80 @@
+ }
+ 
+ #[test]
+-fn tip_only_skips_a_superseded_local_job() {
+-    let dir = temp_dir("tip-only-submit");
++fn finder_split_and_refresh() {
++    use nb_work::frames::{self, Hello};
++    let dir = temp_dir("finder");
+     let node = open(&dir);
+     let live = Live::new();
+     let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+     node.set_miner_lock(demo::MINER_LOCK);
+-    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+-    let mut miner = TcpStream::connect(work.addr).expect("miner dials the work service");
+-    miner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+-    let mut buf = Vec::new();
+-    let first = read_job(&mut miner, &mut buf);
+-
+-    let extra = vec![0xAB; first.extranonce_size as usize];
+-    assert_eq!(node.submit_current_work(u64::MAX, &extra, first.time_start, 7), Err(4));
+-    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 7), Ok(1));
+-    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 8), Err(3));
+-    assert_eq!(node.height(), 1);
+-    drop(miner);
+-    drop(work);
+-    drop(node);
+-    let _ = std::fs::remove_dir_all(dir);
+-}
++    let own = node.start_work_service("127.0.0.1:0".parse().unwrap(), log.clone(), live.clone()).unwrap();
++    let guests = node.start_finder_service("127.0.0.1:0".parse().unwrap(), log, live).unwrap();
++    let connect = |name: String| {
++        let mut s = TcpStream::connect(guests.addr).unwrap();
++        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
++        let hello = Hello { version: frames::PROTOCOL_VERSION, name, lane: nb_work::ANY_LANE };
++        s.write_all(&frames::frame(frames::MSG_HELLO, &hello.encode())).unwrap();
++        s
++    };
++    for bad in [
++        "nb-miner-gpu 1.1.2".to_string(),
++        "neu1qbad.rig".into(),
++        "neu1q9g4z52329g4z52329g4z52329g4z52329g4z52329g4z52329g4qc8d3mx.rig".into(),
++        format!("{}.", nb_chain::address::encode_address("neu", [8u8; 32])),
++        format!("{}.bad.worker", nb_chain::address::encode_address("neu", [8u8; 32])),
++        format!("{}.x", nb_chain::address::encode_address("tneu", [8u8; 32])),
++    ] {
++        let mut bad = connect(bad);
++        assert_eq!(bad.read(&mut [0; 5]).unwrap(), 0);
++    }
++    let mut owner = TcpStream::connect(own.addr).unwrap();
++    owner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
++    let mut ob = vec![];
++    let mut oj = read_job(&mut owner, &mut ob);
++    let guest = |k: u8| {
++        let mut s = connect(format!("{}.rig", nb_chain::address::encode_address("neu", [k; 32])));
++        s.write_all(&frames::frame(frames::MSG_URL_OK, &[])).unwrap();
++        s.write_all(&frames::frame(nb_work::verify::MSG_VERIFY_OK, &[1])).unwrap();
++        s
++    };
++    let mut a = guest(42);
++    let mut ab = vec![];
++    let mut aj = read_job(&mut a, &mut ab);
++    let mut b = guest(43);
++    let mut bb = vec![];
++    let mut bj = read_job(&mut b, &mut bb);
++    assert_ne!(aj.id, bj.id);
++    a.write_all(&ref_frame(MSG_NEED, SEED_MODEL, &aj.weights_id)).unwrap();
++    aj = read_job(&mut a, &mut ab);
++    assert!(aj.coinbase_suffix.windows(32).any(|b| b == [42u8; 32]));
++    let submit = |j: &Job| {
++        Submit { id: j.id, extranonce: vec![0xAB; j.extranonce_size as usize], time: j.time_start, nonce: 7 }.encode()
++    };
++    assert_ne!(aj.id, bj.id);
++    assert_ne!(aj.id, oj.id);
++    a.write_all(&submit(&bj)).unwrap();
++    assert!(!read_result(&mut a, &mut ab).accepted);
++    for (index, key) in [[42u8; 32], [43u8; 32], demo::MINER_LOCK].into_iter().enumerate() {
++        match index {
++            0 => a.write_all(&submit(&aj)),
++            1 => b.write_all(&submit(&bj)),
++            _ => owner.write_all(&submit(&oj)),
++        }
++        .unwrap();
++        oj = read_job(&mut owner, &mut ob);
++        aj = read_job(&mut a, &mut ab);
++        bj = read_job(&mut b, &mut bb);
++        let r = match index {
++            0 => read_result(&mut a, &mut ab),
++            1 => read_result(&mut b, &mut bb),
++            _ => read_result(&mut owner, &mut ob),
++        };
++        assert!(r.accepted);
++        let block = node.block_at(index as u32 + 1).unwrap();
++        assert_eq!(block.txs[0].outputs[0].lock_data, key);
++        assert!(block.txs[0].outputs[0].amount > 0);
++    }
++    drop((a, b, owner, guests, own, node));
++    let _ = fs::remove_dir_all(dir);
++}
+--- main/node/crates/nb-pow/src/cuda.rs
++++ deployed-build-source/node/crates/nb-pow/src/cuda.rs
+@@ -582,23 +582,16 @@
+     /// the largest `hmax` of the attempts added or subtracted, and the `res_e` of their state (`None` when empty).
+     pub fn sum_read(&mut self) -> Result<GradSum, String> {
+         let tensors = self.profile.tensors();
++        let mut bufs: Vec<Vec<i64>> = tensors.iter().map(|t| vec![0i64; t.len()]).collect();
++        let ptrs: Vec<*mut i64> = bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+         let mut touched = vec![0u8; tensors.len()];
+         let (mut hmax, mut res_e) = (0i64, 0 as c_int);
+-        // SAFETY: null output requests metadata only. We exclusively borrow this
+-        // workspace throughout both calls, so the running sum cannot change.
+-        let n = unsafe { nbg_sum_read(self.raw, std::ptr::null(), touched.as_mut_ptr(), &mut hmax, &mut res_e) };
++        // SAFETY: one array per tensor of the tensor's length and one flag per tensor, alive for the call.
++        let n = unsafe { nbg_sum_read(self.raw, ptrs.as_ptr(), touched.as_mut_ptr(), &mut hmax, &mut res_e) };
+         if n < 0 {
+-            return Err("reading the running sum metadata failed".into());
+-        }
+-        let mut sums: Vec<Option<Vec<i64>>> =
+-            tensors.iter().zip(&touched).map(|(t, &used)| (used != 0).then(|| vec![0; t.len()])).collect();
+-        let ptrs: Vec<*mut i64> =
+-            sums.iter_mut().map(|v| v.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr)).collect();
+-        // SAFETY: a full-size live buffer for each touched tensor; null skips the rest.
+-        let copied = unsafe { nbg_sum_read(self.raw, ptrs.as_ptr(), std::ptr::null_mut(), &mut hmax, &mut res_e) };
+-        if copied != n {
+             return Err("reading the running sum failed".into());
+         }
++        let sums: Vec<Option<Vec<i64>>> = bufs.into_iter().zip(&touched).map(|(b, &t)| (t != 0).then_some(b)).collect();
+         let any = sums.iter().any(Option::is_some);
+         Ok(GradSum::from_parts(sums, n as usize, hmax, any.then_some(res_e)))
+     }
+--- main/node/crates/nb-pow/src/cuda/eval.rs
++++ deployed-build-source/node/crates/nb-pow/src/cuda/eval.rs
+@@ -124,38 +124,6 @@
+         h.update(&buf);
+     }
+     BindKey { level: bind.level, addr: sum as *const BoundSum as usize, print: *h.finalize().as_bytes() }
+-}
+-
+-// Reference attempts consume weights, never optimizer momentum. Drop obsolete
+-// snapshots before allocating replacements. In low RAM mode only the in-flight
+-// audit owns a snapshot; the next audit rebuilds it.
+-fn audit_inputs(
+-    inner: &mut Inner,
+-    state: &State,
+-    weights_id: &[u8; 32],
+-    bind: &Bind,
+-    key: BindKey,
+-) -> (Arc<State>, Arc<BoundSum>) {
+-    if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
+-        inner.audit_state = None;
+-        inner.audit_state = Some((*weights_id, Arc::new(state.weights_only())));
+-    }
+-    let st = inner.audit_state.as_ref().expect("audit state").1.clone();
+-    let bs = if bind.level == 0 {
+-        inner.audit_bind = None;
+-        Arc::new(BoundSum::empty())
+-    } else {
+-        if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
+-            inner.audit_bind = None;
+-            inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
+-        }
+-        inner.audit_bind.as_ref().expect("audit bind").1.clone()
+-    };
+-    if std::env::var_os("NB_LOW_RAM").as_deref() == Some(std::ffi::OsStr::new("1")) {
+-        inner.audit_state = None;
+-        inner.audit_bind = None;
+-    }
+-    (st, bs)
+ }
+ 
+ impl GpuEvaluator {
+@@ -320,7 +288,18 @@
+             None => return Ok(()), // the model changed: no sample this time
+         }
+         let device = ws.sum_read()?.fingerprint();
+-        let (st, bs) = audit_inputs(inner, state, weights_id, bind, key);
++        if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
++            inner.audit_state = Some((*weights_id, Arc::new(state.clone())));
++        }
++        let st = inner.audit_state.as_ref().expect("audit state").1.clone();
++        let bs = if bind.level == 0 {
++            Arc::new(BoundSum::empty())
++        } else {
++            if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
++                inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
++            }
++            inner.audit_bind.as_ref().expect("audit bind").1.clone()
++        };
+         let (ds, k, lane, level) = (item.dataset.clone(), item.key, item.lane, bind.level);
+         self.auditor.offer_check(move || {
+             let a = st.attempt_bound_fast(&ds, &k, lane, level, &bs);
+@@ -434,7 +413,18 @@
+         {
+             return;
+         }
+-        let (st, bs) = audit_inputs(inner, state, weights_id, bind, key);
++        if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
++            inner.audit_state = Some((*weights_id, Arc::new(state.clone())));
++        }
++        let st = inner.audit_state.as_ref().expect("audit state").1.clone();
++        let bs = if bind.level == 0 {
++            Arc::new(BoundSum::empty())
++        } else {
++            if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
++                inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
++            }
++            inner.audit_bind.as_ref().expect("audit bind").1.clone()
++        };
+         let (ds, k, lane, level) = (item.dataset.clone(), item.key, item.lane, bind.level);
+         self.auditor.offer_check(move || {
+             let r = st.attempt_bound_fast(&ds, &k, lane, level, &bs);
+@@ -703,6 +693,20 @@
+             .position(|s| s.book.round == *round && s.book.weights_id == *weights_id)
+             .ok_or_else(|| err("no resident sum of this round"))?;
+         let RoundSlot { book, model, ws } = &mut inner.rounds[at];
++        // At least held - listed attempts must be subtracted. Rebuilding
++        // the exact list costs listed attempts. Leave a margin for reset.
++        if !items.is_empty()
++            && book.held.len() > items.len().saturating_mul(2).saturating_add(32)
++            && std::env::var("NB_SHORT_LIST_REPLAY").as_deref() == Ok("1")
++        {
++            let held = book.held.len();
++            if let Err(e) = ws.sum_reset() {
++                inner.rounds.remove(at);
++                return Err(err(e));
++            }
++            book.held.clear();
++            eprintln!("nb-node: rebuilding resident sum held={held} listed={}", items.len());
++        }
+         let ws = std::cell::RefCell::new(ws);
+         let r = reconcile(
+             book,
+@@ -809,6 +813,23 @@
+             (0..6u8).map(|i| Item { key: *blake3::hash(&[i]).as_bytes(), lane: 0, dataset: ds.clone() }).collect();
+         let device = super::super::devices().into_iter().next().expect("a device");
+         let gpu = GpuEvaluator::new(&device, None, 4, 0, 1, true).expect("self-tested device");
++        if std::env::var("NB_SHORT_LIST_REPLAY").as_deref() == Ok("1") {
++            let empty = BoundSum::empty();
++            let bind = Bind { level: 0, sum: &empty };
++            let round = [35u8; 32];
++            let held: Vec<_> =
++                (0..64u8).map(|i| Item { key: *blake3::hash(&[i]).as_bytes(), lane: 0, dataset: ds.clone() }).collect();
++            gpu.resident_add(&round, &st, &wid, &held, bind).unwrap();
++            for list in [&held[60..], &held[58..63], &held[..42], &held[1..4]] {
++                let (got, outcomes) = gpu.resident_list(&round, &st, &wid, list, bind).unwrap();
++                let mut want = GradSum::new(&profile);
++                let expected = Reference.add_to_sum(&st, &wid, list, 1, bind, &mut want).unwrap();
++                assert_eq!(outcomes, expected);
++                assert_eq!(got.count(), want.count());
++                assert_eq!(got.hmax(), want.hmax());
++                assert_eq!(got.fingerprint(), want.fingerprint());
++            }
++        }
+         // a bound sum from the reference's sum of the six attempts
+         let mut s0 = GradSum::new(&profile);
+         Reference.add_to_sum(&st, &wid, &items, 1, Bind { level: 0, sum: &BoundSum::empty() }, &mut s0).unwrap();
+--- main/node/crates/nb-pow/src/neuralhash/bind.rs
++++ deployed-build-source/node/crates/nb-pow/src/neuralhash/bind.rs
+@@ -29,6 +29,8 @@
+     ) -> c_int;
+     fn nh_bind_nchunks(p: *const super::NhProfile) -> i64;
+     fn nh_bsum_from_entries(b: *mut NhBsum, p: *const super::NhProfile, entries: *const i32, pm: *const i32);
++    fn nh_bsum_alloc(b: *mut NhBsum, n: i64);
++    fn nh_bsum_copy(dst: *mut NhBsum, src: *const NhBsum);
+     fn nh_bsum_free(b: *mut NhBsum);
+     fn nh_bsum_cbytes(b: *const NhBsum, c: i64, out: *mut u8);
+     fn nh_bind_root(b: *const NhBsum, out: *mut u8);
+@@ -53,42 +55,42 @@
+ 
+ /// A bound sum `Σ*`: the trunk part of a step's exact gradient sum in chunks of `BIND_CHUNK` entries, or the empty
+ /// sum (before the chain's first step).
+-#[derive(Clone)]
+ pub struct BoundSum {
+-    storage: std::sync::Arc<SumStorage>,
+-}
+-
+-// One immutable allocation, shared by the verifier and its background auditor.
+-// A downloaded Vec keeps its Rust allocator; only C-owned chunks go to nh_bsum_free.
+-struct SumStorage {
+     raw: Box<NhBsum>,
+-    owner: Option<Vec<i32>>,
++    /// `bind_root`, computed once: the sum never changes after construction, and the root hashes every chunk (seconds
++    /// at S6; it was computed again for every job, under the node lock).
+     root: std::sync::OnceLock<[u8; 32]>,
+ }
+ 
+-// SAFETY: raw.chunk points into owner or uniquely owned C storage, and no method
+-// mutates these entries or reallocates the vector after construction.
+-unsafe impl Send for SumStorage {}
+-// SAFETY: readers see immutable chunks; the cached root uses OnceLock.
+-unsafe impl Sync for SumStorage {}
+-
+-impl Drop for SumStorage {
++// SAFETY: the sum owns its chunk array; it is read-only after construction.
++unsafe impl Send for BoundSum {}
++// SAFETY: as above.
++unsafe impl Sync for BoundSum {}
++
++impl Drop for BoundSum {
+     fn drop(&mut self) {
+-        if self.owner.is_none() && !self.raw.chunk.is_null() {
+-            // SAFETY: this is the last Arc and only C-owned chunks reach here.
++        if !self.raw.chunk.is_null() {
++            // SAFETY: the array was allocated by the C reference and is freed once.
+             unsafe { nh_bsum_free(&mut *self.raw) };
+         }
+     }
+ }
+ 
++impl Clone for BoundSum {
++    fn clone(&self) -> BoundSum {
++        let mut raw: Box<NhBsum> = zeroed_box();
++        if self.raw.nleaves > 0 {
++            // SAFETY: `self.raw` is a valid sum; `raw` is zeroed and receives a fresh copy.
++            unsafe { nh_bsum_copy(&mut *raw, &*self.raw) };
++        }
++        BoundSum { raw, root: self.root.clone() }
++    }
++}
++
+ impl BoundSum {
+-    fn shared(raw: Box<NhBsum>, owner: Option<Vec<i32>>) -> Self {
+-        Self { storage: std::sync::Arc::new(SumStorage { raw, owner, root: std::sync::OnceLock::new() }) }
+-    }
+-
+     /// The empty sum: `W` is 32 zero bytes and the masks are unchanged.
+     pub fn empty() -> BoundSum {
+-        Self::shared(zeroed_box(), None)
++        BoundSum { raw: zeroed_box(), root: std::sync::OnceLock::new() }
+     }
+ 
+     /// `Σ*` of a step's gradient sum: its trunk tensors' entries, which must each fit an i32 (they do for at most
+@@ -110,16 +112,16 @@
+         let mut raw: Box<NhBsum> = zeroed_box();
+         // SAFETY: `entries` holds every trunk entry of the profile in order; `raw` is zeroed and filled by the call.
+         unsafe { nh_bsum_from_entries(&mut *raw, &*profile.raw, entries.as_ptr(), std::ptr::null()) };
+-        Self::shared(raw, None)
++        BoundSum { raw, root: std::sync::OnceLock::new() }
+     }
+ 
+     /// The chunk entries, `leaves() * BIND_CHUNK` of them (a checkpoint writes them).
+     pub fn entries(&self) -> &[i32] {
+-        if self.storage.raw.chunk.is_null() {
++        if self.raw.chunk.is_null() {
+             return &[];
+         }
+         // SAFETY: the array holds `nleaves * BIND_CHUNK` entries owned by `self`.
+-        unsafe { std::slice::from_raw_parts(self.storage.raw.chunk, self.storage.raw.nleaves as usize * BIND_CHUNK) }
++        unsafe { std::slice::from_raw_parts(self.raw.chunk, self.raw.nleaves as usize * BIND_CHUNK) }
+     }
+ 
+     /// A sum of `leaves` chunks from its entries (reading a checkpoint; no signed part).
+@@ -128,33 +130,27 @@
+         if leaves.checked_mul(BIND_CHUNK as u64) != Some(entries.len() as u64) {
+             return Err("bound sum of the wrong size".into());
+         }
+-        Self::from_owned_entries(leaves, entries.to_vec())
+-    }
+-
+-    /// Take ownership of an already assembled, unsigned sum without a second full copy.
+-    pub fn from_owned_entries(leaves: u64, mut entries: Vec<i32>) -> Result<Self, String> {
+-        if leaves.checked_mul(BIND_CHUNK as u64) != Some(entries.len() as u64) {
+-            return Err("bound sum of the wrong size".into());
+-        }
+-        if leaves == 0 {
+-            return Ok(Self::empty());
+-        }
+-        let n = leaves as i64;
+-        let raw = Box::new(NhBsum { n, nleaves: n, chunk: entries.as_mut_ptr() });
+-        Ok(Self::shared(raw, Some(entries)))
++        let mut raw: Box<NhBsum> = zeroed_box();
++        // SAFETY: `raw` is zeroed; the call allocates `leaves` chunks.
++        unsafe { nh_bsum_alloc(&mut *raw, leaves as i64) };
++        if leaves > 0 {
++            // SAFETY: the array was just allocated with `entries.len()` entries.
++            unsafe { std::slice::from_raw_parts_mut(raw.chunk, entries.len()) }.copy_from_slice(entries);
++        }
++        Ok(BoundSum { raw, root: std::sync::OnceLock::new() })
+     }
+ 
+     /// Chunks of the sum (0 for the empty sum).
+     pub fn leaves(&self) -> u64 {
+-        self.storage.raw.nleaves as u64
++        self.raw.nleaves as u64
+     }
+ 
+     /// `bind_root`: 32 zero bytes for the empty sum.
+     pub fn root(&self) -> [u8; 32] {
+-        *self.storage.root.get_or_init(|| {
++        *self.root.get_or_init(|| {
+             let mut out = [0u8; 32];
+             // SAFETY: a valid (possibly empty) sum and a 32-byte output.
+-            unsafe { nh_bind_root(&*self.storage.raw, out.as_mut_ptr()) };
++            unsafe { nh_bind_root(&*self.raw, out.as_mut_ptr()) };
+             out
+         })
+     }
+@@ -166,7 +162,7 @@
+         }
+         let mut out = vec![0u8; BIND_CHUNK * 4];
+         // SAFETY: `c` is a chunk of the sum and `out` holds a whole chunk.
+-        unsafe { nh_bsum_cbytes(&*self.storage.raw, c as i64, out.as_mut_ptr()) };
++        unsafe { nh_bsum_cbytes(&*self.raw, c as i64, out.as_mut_ptr()) };
+         Some(out)
+     }
+ 
+@@ -176,16 +172,16 @@
+             return None;
+         }
+         // SAFETY: a valid sum; a null output asks for the length only.
+-        let len = unsafe { nh_bind_proof(&*self.storage.raw, c as i64, std::ptr::null_mut()) };
++        let len = unsafe { nh_bind_proof(&*self.raw, c as i64, std::ptr::null_mut()) };
+         let mut out = vec![0u8; len];
+         // SAFETY: `out` holds the length just returned.
+-        unsafe { nh_bind_proof(&*self.storage.raw, c as i64, out.as_mut_ptr()) };
++        unsafe { nh_bind_proof(&*self.raw, c as i64, out.as_mut_ptr()) };
+         Some(out)
+     }
+ 
+     /// The C sum (`nh_bsum`), for the device library and the fast CPU engine; valid while `self` lives.
+     pub(crate) fn raw_ptr(&self) -> *const c_void {
+-        (&*self.storage.raw as *const NhBsum).cast()
++        (&*self.raw as *const NhBsum).cast()
+     }
+ 
+     /// The number of chunks of a sum over `profile`'s trunk.
+@@ -211,7 +207,7 @@
+         // SAFETY: `opts` is a valid, writable struct and the profile is alive.
+         unsafe { nh_opts_default(&mut *opts, &*self.profile.raw) };
+         opts.bind_level = level as c_int;
+-        opts.bsum = if level > 0 { (&*bsum.storage.raw as *const NhBsum).cast::<c_void>() } else { std::ptr::null() };
++        opts.bsum = if level > 0 { (&*bsum.raw as *const NhBsum).cast::<c_void>() } else { std::ptr::null() };
+         let mut raw: Box<NhResult> = zeroed_box();
+         // SAFETY: valid state, dataset, key, options (whose bound sum outlives the call) and a zeroed result.
+         let rc = unsafe { nh_attempt_ex(&*self.raw, &ds, key.as_ptr(), lane as c_int, &*opts, &mut *raw) };
+--- main/node/crates/nb-pow/src/neuralhash/tests.rs
++++ deployed-build-source/node/crates/nb-pow/src/neuralhash/tests.rs
+@@ -215,23 +215,6 @@
+     }
+     let copy = BoundSum::from_entries(b.leaves(), b.entries()).unwrap();
+     assert_eq!(copy.root(), root);
+-    let owned = b.entries().to_vec();
+-    let ptr = owned.as_ptr();
+-    let downloaded = BoundSum::from_owned_entries(b.leaves(), owned).unwrap();
+-    let shared = downloaded.clone();
+-    drop(downloaded);
+-    assert_eq!(shared.entries().as_ptr(), ptr);
+-    assert_eq!(shared.root(), root);
+-    assert_eq!(shared.proof(0), b.proof(0));
+-    assert_eq!(b.clone().entries().as_ptr(), b.entries().as_ptr());
+-    assert!(BoundSum::from_owned_entries(u64::MAX, vec![]).is_err());
+-    assert!(BoundSum::from_owned_entries(1, vec![0]).is_err());
+-    assert_eq!(BoundSum::from_owned_entries(0, vec![]).unwrap().root(), [0; 32]);
+-    let full = s.attempt_bound_fast(&ds, &[1; 32], 0, 2, &b);
+-    let slim = s.weights_only().attempt_bound_fast(&ds, &[1; 32], 0, 2, &shared);
+-    assert_eq!(full.ticket(), slim.ticket());
+-    assert_eq!(full.digest(), slim.digest());
+-    assert_eq!(full.hmax(), slim.hmax());
+     // A bound attempt differs from an unbound one, and level 2 from level 1.
+     let (a0, a1, a2) = (
+         s.attempt(&ds, &[1; 32], 0),
+--- main/node/crates/nb-seeder/tests/crawl_and_answer.rs
++++ deployed-build-source/node/crates/nb-seeder/tests/crawl_and_answer.rs
+@@ -124,7 +124,6 @@
+         threads: 4,
+         allow_local: true,
+         refresh: Duration::from_millis(200),
+-        relay_listen: None,
+     });
+     let dns_addr: SocketAddr = seeder.start().expect("seeder");
+     assert!(wait_for(|| seeder.counts().1 >= 3, 60), "the seeder did not find the three nodes: {:?}", seeder.counts());
+--- main/node/crates/nb-work/src/frames.rs
++++ deployed-build-source/node/crates/nb-work/src/frames.rs
+@@ -871,8 +871,7 @@
+         if p != self.root || self.next != self.n {
+             return Err(FrameError::BadShape("bound sum incomplete".into()));
+         }
+-        let sum =
+-            BoundSum::from_owned_entries(self.n, std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
++        let sum = BoundSum::from_entries(self.n, &std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
+         if sum.root() != self.root {
+             return Err(FrameError::BadShape("bound sum does not match its root".into()));
+         }
+--- main/pow/cuda/neuralhash_cuda.cu
++++ deployed-build-source/pow/cuda/neuralhash_cuda.cu
+@@ -503,7 +503,10 @@
+ 
+ extern "C" int nbg_model_upload_state(nbg_model *m, const nh_state *s) {
+ #ifdef __CUDACC__
+-    cudaSetDevice(m->dev);
++    if (cudaSetDevice(m->dev) != cudaSuccess) return -1;
++    /* Model uploads have no owning worker stream. A previous context used on
++     * this thread may already have been released by a different thread. */
++    g_nb_stream = 0;
+ #endif
+     const nh_profile *p = m->p;
+     if (s->p->ntensors != p->ntensors) return -1;
+@@ -904,7 +907,10 @@
+ }
+ extern "C" int nbg_model_upload_bind(nbg_model *m, const nbg_bind *b) {
+ #ifdef __CUDACC__
+-    cudaSetDevice(m->dev);
++    if (cudaSetDevice(m->dev) != cudaSuccess) return -1;
++    /* Model uploads have no owning worker stream. A previous context used on
++     * this thread may already have been released by a different thread. */
++    g_nb_stream = 0;
+ #endif
+     g_nb_err = 0;
+     m->bind_level = b ? b->level : 0;
+@@ -2783,9 +2789,6 @@
+     g_nb_err = 0;
+     dsync();
+     const nh_profile *p = c->p;
+-    // Reuse at most 1 MiB of host scratch per read, even for a large embedding.
+-    constexpr size_t tile = 1024 * 1024 / sizeof(int);
+-    std::vector<int> scratch;
+     for (int ti = 0; ti < p->ntensors; ti++) {
+         const int t = c->s_touched[ti] && c->S[ti];
+         if (touched) touched[ti] = (uint8_t)t;
+@@ -2794,14 +2797,9 @@
+         if (c->s64) {
+             d2h(out[ti], c->S[ti], sizeof(int64_t) * ne);
+         } else {
+-            const int *src = static_cast<const int *>(c->S[ti]);
+-            if (scratch.empty()) scratch.resize(tile);
+-            for (size_t off = 0; off < ne; off += tile) {
+-                const size_t count = ne - off < tile ? ne - off : tile;
+-                d2h(scratch.data(), src + off, sizeof(int) * count);
+-                if (g_nb_err) return -1;
+-                for (size_t i = 0; i < count; i++) out[ti][off + i] = scratch[i];
+-            }
++            std::vector<int> v(ne);
++            d2h(v.data(), c->S[ti], sizeof(int) * ne);
++            for (size_t i = 0; i < ne; i++) out[ti][i] = v[i];
+         }
+     }
+     if (hmax) *hmax = c->s_hmax;

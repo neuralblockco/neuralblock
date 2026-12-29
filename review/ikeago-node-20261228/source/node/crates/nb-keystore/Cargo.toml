@@ -1,0 +1,23 @@
+[package]
+name = "nb-keystore"
+description = "NeuralBlock's wallet file (.neuwallet v1) and 24-word recovery phrase: the phrase, key derivation, the encrypted container and the reading of older wallet files. Pure Rust with no randomness inside (the caller passes salt, nonce and entropy), so it also builds for WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-tx = { path = "../nb-tx" }
+nb-json = { path = "../nb-json" }
+blake3 = "1"
+# No default features: they pull in getrandom, which the crate does not need and which does not build for wasm32.
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+zeroize = "1"
+# The older web and treasury vaults are AES-256-GCM (WebCrypto); the phrase checksum is SHA-256 (BIP 39).
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
+sha2 = { version = "0.10.8", default-features = false }
+# NFKC of passwords and passphrases (the protocol rules), as the browser's String.normalize does.
+unicode-normalization = { version = "0.1.24", default-features = false }
+
+[lints]
+workspace = true

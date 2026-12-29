@@ -1,0 +1,244 @@
+//! No mining work during the initial sync (local policy, as Bitcoin Core's and btcd's `getblocktemplate`): a node
+//! whose tip is older than the maximum tip age, or that is below the release's last checkpoint, gives its miners no job
+//! and stops the one they hold, until it leaves the initial sync for good (Bitcoin Core's `IsInitialBlockDownload`).
+//! Peer heights play no part. A node that restarts on an empty data directory and hands out work at height 0 would
+//! have its miners build a chain from genesis that, past the reorg limit, it could never leave.
+//!
+//! The tip-age steps mirror Bitcoin Core's test/functional/feature_maxtipage.py: tips 5..1 s older than the limit keep
+//! the node in its initial sync, a tip exactly at the limit ends it. The latch mirrors `UpdateIBDStatus`.
+
+mod common;
+
+use std::fs;
+use std::io::Read;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Builder, open, open_with, temp_dir, test_network, wait_for, wire};
+use nb_chain::demo;
+use nb_node::Node;
+use nb_node::daemon::WorkHandle;
+use nb_node::node::{JOB_REFRESH_SECS, MAX_TIP_AGE, now};
+use nb_node::style::{ColorMode, Live, Log};
+use nb_work::frames::{FrameOut, MSG_JOB, MSG_STOP, parse_frame};
+
+fn tip_time(node: &Node) -> u64 {
+    node.header_at(node.height()).expect("tip header").time
+}
+
+fn accept_all(node: &Node, blocks: &[nb_chain::Block]) {
+    for b in blocks {
+        node.accept_block(b.clone()).expect("accept");
+    }
+}
+
+/// The type of every work-service frame read within `window`.
+fn frames_within(miner: &mut TcpStream, window: Duration) -> Vec<u8> {
+    let end = std::time::Instant::now() + window;
+    let (mut buf, mut out) = (Vec::new(), Vec::new());
+    while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+        miner.set_read_timeout(Some(left.max(Duration::from_millis(10)))).unwrap();
+        let mut chunk = [0u8; 65536];
+        match miner.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        while let Ok(FrameOut::Message { msg_type, consumed, .. }) = parse_frame(&buf) {
+            out.push(msg_type);
+            buf.drain(..consumed);
+        }
+    }
+    out
+}
+
+/// A node of the test network with the gate on, and its data directory.
+fn gated(tag: &str) -> (Node, std::path::PathBuf) {
+    let dir = temp_dir(tag);
+    let node = open(&dir);
+    node.set_catchup_gate(true);
+    (node, dir)
+}
+
+/// The work service of `node` with one miner connected.
+fn miner_of(node: &Node) -> (WorkHandle, TcpStream) {
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+    let miner = TcpStream::connect(work.addr).expect("miner dials the work service");
+    (work, miner)
+}
+
+#[test]
+fn without_the_gate_a_node_gives_work_whatever_its_state() {
+    // Library use and regtest leave the gate off: an old tip, nothing holds work back.
+    let dir = temp_dir("catchup-off");
+    let node = open(&dir);
+    let far = tip_time(&node) + 10 * MAX_TIP_AGE;
+    assert_eq!(node.behind(far), None);
+    assert!(node.make_job(demo::MINER_LOCK, 0, far).is_ok());
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tip_age_steps_as_bitcoin_cores_feature_maxtipage() {
+    // The default and Bitcoin's test values (20, 10, 5, 2, 1 hours): 5..1 s past the limit hold, exactly at it releases.
+    for age in [MAX_TIP_AGE, 20 * 3600, 10 * 3600, 5 * 3600, 2 * 3600, 3600] {
+        let (node, dir) = gated("catchup-maxtipage");
+        accept_all(&node, &Builder::of(&node).blocks(2, 600));
+        if age != MAX_TIP_AGE {
+            node.set_max_tip_age(age);
+        }
+        let t = tip_time(&node);
+        for delta in [5, 4, 3, 2, 1] {
+            let why = node.behind(t + age + delta).expect("a tip older than the limit holds work back");
+            assert!(why.contains("initial sync") && why.contains("old"), "{why}");
+            assert!(node.initial_sync(t + age + delta).is_some());
+            assert!(node.make_job(demo::MINER_LOCK, 0, t + age + delta).is_err());
+        }
+        assert_eq!(node.behind(t + age), None, "a tip exactly at the limit ends the initial sync (age {age})");
+        assert!(node.make_job(demo::MINER_LOCK, 0, t + age).is_ok());
+        drop(node);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn leaving_the_initial_sync_is_latched() {
+    let (node, dir) = gated("catchup-latch");
+    let t = tip_time(&node);
+    assert_eq!(node.initial_sync(t + 60), None);
+    // A month without a block: still out of the initial sync, as Bitcoin Core's latch (a slow network keeps its miners).
+    assert_eq!(node.behind(t + 30 * MAX_TIP_AGE), None);
+    assert!(node.make_job(demo::MINER_LOCK, 0, t + 30 * MAX_TIP_AGE).is_ok());
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_fresh_node_long_after_launch_gives_no_work_at_genesis() {
+    // The failure this gate prevents: an empty data directory, days after the genesis block. Not exempt at height 0.
+    let (node, dir) = gated("catchup-genesis");
+    let later = tip_time(&node) + 3 * MAX_TIP_AGE;
+    for _ in 0..3 {
+        assert!(node.behind(later).is_some(), "still held: nothing was caught up");
+        assert!(node.make_job(demo::MINER_LOCK, 0, later).is_err());
+        assert!(node.current_job(demo::MINER_LOCK, 0, later).is_err());
+    }
+    // At launch the genesis block is recent: a new network starts mining at once.
+    let (fresh, dir2) = gated("catchup-launch");
+    assert_eq!(fresh.behind(tip_time(&fresh) + 60), None);
+    drop(node);
+    drop(fresh);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn peers_claiming_any_height_never_hold_a_node_with_a_recent_tip() {
+    // Gaming, and the reason the rule is Bitcoin Core's: a peer's height is a claim in its `version` message. Peers
+    // announcing a height the chain cannot have (4 billion), or a plausible one just ahead, are many and distinct; a
+    // node whose tip is recent and past the last checkpoint still leaves its initial sync and gives work.
+    for claim in [4_000_000_000u32, 500, 30, 2] {
+        let (node, dir) = gated("catchup-claims");
+        accept_all(&node, &Builder::of(&node).blocks(5, 600));
+        let t = tip_time(&node);
+        let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+        let liars: Vec<TcpStream> = (0..6).map(|_| wire::connect(&node, p2p.addr, 1, claim)).collect();
+        assert!(wait_for(|| node.peer_count() == 6, 10));
+        assert_eq!(node.behind(t + 60), None, "six peers claiming {claim}: not held");
+        assert!(node.make_job(demo::MINER_LOCK, 0, t + 60).is_ok());
+        drop((liars, p2p));
+        drop(node);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn an_old_tip_is_held_whatever_the_peers_show() {
+    // The other way round: peers level with an old tip (or below it) do not release it; only a recent tip does.
+    let (node, dir) = gated("catchup-old");
+    let t = tip_time(&node);
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let level: Vec<TcpStream> = (0..3).map(|_| wire::connect(&node, p2p.addr, 1, 0)).collect();
+    assert!(wait_for(|| node.peer_count() == 3, 10));
+    let why = node.behind(t + 2 * MAX_TIP_AGE).expect("a two-day-old tip");
+    assert!(why.contains("old"), "{why}");
+    drop((level, p2p));
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_syncing_node_gives_work_once_its_tip_is_recent() {
+    // A holds 30 blocks; B is empty with the gate on and a one-hour tip age, so its genesis block (five hours older
+    // than A's tip) holds it. B syncs from A and gives work again once its tip is recent, on A's chain.
+    let (dir_a, dir_b) = (temp_dir("catchup-sync-a"), temp_dir("catchup-sync-b"));
+    let a = open(&dir_a);
+    accept_all(&a, &Builder::of(&a).blocks(30, 600));
+    let (b, t) = (open(&dir_b), tip_time(&a));
+    b.set_catchup_gate(true);
+    b.set_max_tip_age(3600);
+    assert!(b.behind(t + 60).is_some(), "B is held before it downloads anything");
+    let p2p_a = a.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    b.connect_peer(p2p_a.addr).expect("B dials A");
+    assert!(wait_for(|| b.height() == 30, 90), "B synced A's chain");
+    assert_eq!(b.tip_id(), a.tip_id());
+    assert_eq!(b.behind(t + 60), None, "caught up: work again");
+    assert!(b.make_job(demo::MINER_LOCK, 0, t + 60).is_ok());
+    drop(p2p_a);
+    drop(a);
+    drop(b);
+    for d in [dir_a, dir_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn miners_get_a_stop_and_no_job_during_the_sync_and_work_once_it_ends() {
+    let (node, dir) = gated("catchup-miners");
+    node.set_catchup_gate(false);
+    let (work, mut miner) = miner_of(&node);
+    assert!(frames_within(&mut miner, Duration::from_secs(5)).contains(&MSG_JOB), "work with the gate off");
+    // The gate on, the genesis tip days old (real time): the miner is told to stop and gets no job, its session open.
+    node.set_catchup_gate(true);
+    node.refresh_miner_jobs(now() + JOB_REFRESH_SECS);
+    let frames = frames_within(&mut miner, Duration::from_secs(3));
+    assert!(frames.contains(&MSG_STOP), "the miner stops the job it holds: {frames:?}");
+    assert!(!frames.contains(&MSG_JOB), "and gets no new one: {frames:?}");
+    node.refresh_miner_jobs(now() + 2 * JOB_REFRESH_SECS);
+    assert!(!frames_within(&mut miner, Duration::from_secs(2)).contains(&MSG_JOB), "still none at the next refresh");
+    assert_eq!(node.miner_count(), 1, "the session stays open");
+    // A recent block: the initial sync ends and the push for the new tip brings the miner work again.
+    let gap = now() - tip_time(&node) - 30;
+    let recent = Builder::of(&node).next(gap);
+    node.accept_block(recent).expect("a recent block");
+    assert!(frames_within(&mut miner, Duration::from_secs(5)).contains(&MSG_JOB), "work after the sync");
+    drop(work);
+    drop(miner);
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_mainnet_node_without_a_peer_gives_no_work() {
+    let dir = temp_dir("catchup-mainnet");
+    let mut network = test_network();
+    network.name = "mainnet";
+    let node = open_with(&dir, network, false);
+    node.set_catchup_gate(true);
+    let t = tip_time(&node);
+    let why = node.behind(t + 60).expect("not connected");
+    assert!(why.contains("not connected"), "{why}");
+    let p2p = node.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let peer = wire::connect(&node, p2p.addr, 1, 0);
+    assert!(wait_for(|| node.behind(t + 60).is_none(), 10), "one peer: work");
+    drop(peer);
+    assert!(wait_for(|| node.peer_count() == 0, 10));
+    assert!(node.behind(t + 60).unwrap().contains("not connected"), "the peer rule holds after the sync too");
+    drop(p2p);
+    drop(node);
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1,0 +1,16 @@
+[package]
+name = "nb-seeder"
+description = "NeuralBlock DNS seeder: crawls the peer-to-peer network and answers DNS queries with live, up-to-date nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-node = { path = "../nb-node" }
+blake3 = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+nb-chain = { path = "../nb-chain" }

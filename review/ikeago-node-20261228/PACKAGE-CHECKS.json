@@ -1,0 +1,9 @@
+{
+  "source_files_verified": 309,
+  "patch_reproduces_snapshot": true,
+  "gate_python_syntax": "passed (AST only; not executed)",
+  "credential_pattern_matches": 0,
+  "excluded_runtime_paths_found": 0,
+  "top_level_upstream_code": "unchanged; archival files only",
+  "new_cuda_build_or_gpu_test": false
+}

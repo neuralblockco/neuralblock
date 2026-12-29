@@ -1,0 +1,91 @@
+name: release-gui
+
+# Builds NeuralBlock Wallet installers for a draft release of this repository and attaches them to it: the wallet's
+# source from neuralblockco/neuralblock-wallet; the embedded ledger node (nb-node) and the wallet core (nb_wasm.wasm)
+# from the release itself, checked against its SHA256SUMS. Then SHA256SUMS is written again over every file of the
+# release, and a signature of the earlier SHA256SUMS is removed. Unsigned installers.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release
+        required: true
+      wallet_ref:
+        description: Commit, branch or tag of neuralblockco/neuralblock-wallet
+        required: true
+        default: main
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15-intel, name: mac-x64, args: "--mac dmg --x64" }
+          - { os: windows-latest, name: win, args: "--win nsis portable --x64" }
+          # The deb format needs a homepage in the app's metadata: supplied here, so the wallet source stays as it is.
+          - { os: ubuntu-latest, name: linux, args: "--linux AppImage deb --x64 -c.extraMetadata.homepage=https://neuralblockco.fun" }
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: neuralblockco/neuralblock-wallet
+          ref: ${{ inputs.wallet_ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Embedded node and wallet core from the release
+        shell: bash
+        run: |
+          case "${{ matrix.name }}" in
+            mac-x64) a=neuralblock-$TAG-macos-x86_64.tar.gz ;;
+            win)     a=neuralblock-$TAG-windows-x86_64.zip ;;
+            linux)   a=neuralblock-$TAG-linux-x86_64.tar.gz ;;
+          esac
+          mkdir -p rel && gh release download "$TAG" --repo "${{ github.repository }}" -D rel -p "$a" -p nb_wasm.wasm -p SHA256SUMS
+          (cd rel && { sha256sum -c SHA256SUMS --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS --ignore-missing; })
+          cp rel/nb_wasm.wasm wallets/core-js/nb_wasm.wasm
+          d=wallets/gui/packages/desktop/resources/bin
+          case "${{ matrix.name }}" in
+            mac-x64) mkdir -p $d/mac-x64 && tar -xzf rel/$a -C $d/mac-x64 ./nb-node && bin=$d/mac-x64/nb-node ;;
+            win)     mkdir -p $d/win-x64 && 7z e -y rel/$a nb-node.exe -o$d/win-x64 >/dev/null && bin=$d/win-x64/nb-node.exe ;;
+            linux)   mkdir -p $d/linux-x64 && tar -xzf rel/$a -C $d/linux-x64 ./nb-node && bin=$d/linux-x64/nb-node ;;
+          esac
+          echo "NB_NODE_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+          ls -la "$bin"
+      - name: Wallet core
+        shell: bash
+        run: cd wallets/core-js && npm ci && npm run build
+      - name: Package (unsigned)
+        shell: bash
+        working-directory: wallets/gui
+        run: |
+          npm ci
+          npm run dist -w packages/desktop -- ${{ matrix.args }} --publish never
+      - name: Attach to the draft release
+        shell: bash
+        run: |
+          cd wallets/gui/packages/desktop/release && ls -la
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber $(ls *.dmg *.exe *.AppImage *.deb 2>/dev/null)
+
+  sums:
+    needs: package
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: SHA256SUMS over every file of the release
+        run: |
+          gh release delete-asset "$TAG" SHA256SUMS.minisig2 --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          mkdir -p all && cd all
+          gh release download "$TAG" --repo "${{ github.repository }}"
+          rm -f SHA256SUMS SHA256SUMS.minisig2
+          sha256sum * | tee ../SHA256SUMS
+          cd .. && gh release upload "$TAG" SHA256SUMS --repo "${{ github.repository }}" --clobber

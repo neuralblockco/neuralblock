@@ -1,0 +1,26 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-cpuminer"
+description = "CPU miner of the NeuralBlock work service: NeuralHash attempts with the C reference."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nb-miner-cpu"
+path = "src/main.rs"
+
+[dependencies]
+nb-block = { path = "../nb-block" }
+nb-chain = { path = "../nb-chain" }
+nb-pow = { path = "../nb-pow" }
+nb-work = { path = "../nb-work" }
+blake3 = "1"
+# Downloads of a pool's model and bound-sum files (CDN), HTTPS with rustls; nothing else uses the network this way.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+nb-node = { path = "../nb-node" }
+
+[lints]
+workspace = true

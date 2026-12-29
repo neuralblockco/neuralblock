@@ -1,0 +1,15 @@
+[package]
+name = "nb-tx"
+description = "NeuralBlock transactions, locks, witnesses (ML-DSA-65 and its multisig) and addresses: the consensus encoding and checks a wallet needs, pure Rust, so it also builds for WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-codec = { path = "../nb-codec" }
+blake3 = "1"
+# ML-DSA-65 (FIPS 204), pure Rust: the post-quantum lock type 3
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
+
+[lints]
+workspace = true

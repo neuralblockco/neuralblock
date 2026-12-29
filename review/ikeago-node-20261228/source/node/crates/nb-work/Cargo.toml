@@ -1,0 +1,18 @@
+# Modified by the NeuralBlock project (2026): derived from NEB (github.com/SilasEigen/neb), Apache-2.0.
+[package]
+name = "nb-work"
+description = "Work service of the NeuralBlock node: frames, model channel, mempool, block templates and submissions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nb-block = { path = "../nb-block" }
+nb-codec = { path = "../nb-codec" }
+nb-chain = { path = "../nb-chain" }
+nb-pow = { path = "../nb-pow" }
+blake3 = "1"
+zstd = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true

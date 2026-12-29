@@ -1,0 +1,29 @@
+[package]
+name = "nb-gpuminer"
+description = "GPU miner of the NeuralBlock work service: batched NeuralHash attempts on CUDA devices, self-tested, re-checked and audited."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Builds the device path of pow/cuda with nvcc through nb-pow. Without a device feature the crate and its binary still
+# build; the binary then only says so.
+cuda = ["nb-pow/cuda"]
+# The host emulation of the device path (one emulated device, both kernel paths; slow, for tests without a GPU).
+cuda-emu = ["nb-pow/cuda-emu"]
+
+[[bin]]
+name = "nb-miner-gpu"
+path = "src/main.rs"
+
+[dependencies]
+nb-chain = { path = "../nb-chain" }
+nb-cpuminer = { path = "../nb-cpuminer" }
+nb-pow = { path = "../nb-pow" }
+nb-work = { path = "../nb-work" }
+
+[dev-dependencies]
+nb-node = { path = "../nb-node" }
+
+[lints]
+workspace = true

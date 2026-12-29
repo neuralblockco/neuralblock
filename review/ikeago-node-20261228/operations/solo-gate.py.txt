@@ -1,0 +1,272 @@
+import base64,json,http.client,pathlib
+import os,stat,pwd
+fd=os.open('/var/lib/nb-pull/chain/.cookie',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+st=os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_uid!=pwd.getpwnam('nbledger').pw_uid or st.st_size>256: raise SystemExit('unexpected RPC file')
+modefd=os.open('/run/nb-six-mode',os.O_RDWR|os.O_NOFOLLOW)
+assert os.fstat(modefd).st_uid==0 and stat.S_ISREG(os.fstat(modefd).st_mode)
+user=pwd.getpwnam('nobody')
+os.setgroups([])
+os.setgid(user.pw_gid)
+os.setuid(user.pw_uid)
+cookie=os.read(fd,256).strip()
+os.close(fd)
+def rpc(method,*args):
+ c=http.client.HTTPConnection("127.0.0.1",7352,timeout=120 if method=='invalidateblock' else 5)
+ auth=base64.b64encode(cookie).decode()
+ c.request("POST","/",json.dumps(dict(jsonrpc='2.0',id=1,method=method,params=list(args))),{'Authorization':'Basic '+auth,'Content-Type':'application/json'})
+ data=json.loads(c.getresponse().read(16777216 if method=='getblock' else 262144))
+ c.close()
+ if data.get('error'):raise ValueError('syncing')
+ return data['result']
+import asyncio as a,time
+branch="c9d9790657d2d50d90ec1419fad2c8634c44a2b47671e588ff9811a66d3fed7c"
+class CatchUp(Exception):pass
+class PendingBlock(ValueError):
+ def __init__(self,height,block):
+  super().__init__('syncing')
+  self.height,self.block=height,block
+
+def check_gap(local,height,block):
+ if local>=height:return
+ if height-local>5:raise ValueError('syncing')
+ raise PendingBlock(height,block)
+
+class SyncHold:
+ # Hold only an existing solo request. Never write S, even on recovery.
+ def __init__(self):
+  self.deadline=None
+  self.expected={}
+ def wait(self,ex,now):
+  if not isinstance(ex,PendingBlock):return False
+  if self.deadline is None:self.deadline=now+90
+  if now>=self.deadline or self.expected.get(ex.height,ex.block)!=ex.block:return False
+  self.expected[ex.height]=ex.block
+  return True
+ def confirm(self,height,now,gethash):
+  if self.deadline is None:return
+  if now>=self.deadline:raise ValueError('sync timeout')
+  for n,k in self.expected.items():
+   if height<n:raise PendingBlock(n,k)
+   if gethash(n)!=k:raise ValueError('branch mismatch')
+
+class Pause:
+ def __init__(self):self.until=0;self.goal=0
+ def waiting(self,ex,now):
+  if not isinstance(ex,CatchUp):return False
+  if not self.until:self.until=now+90
+  self.goal=max(self.goal,ex.args[0])
+  return now<self.until
+ def clear(self,reference):
+  if reference<self.goal:raise CatchUp(self.goal)
+  self.goal=self.until=0
+def eligible(i,peers,ref,gethash,now,mono):
+ h=i['blocks']
+ if i['network']!='mainnet' or h<204 or any(i[k] for k in ('initialsync','unchecked','warnings','workheld')):raise ValueError('node not ready')
+ height,bhash,stamp,seen=ref
+ if not 0<=mono-seen<=90 or not -120<=now-stamp<=3600:raise ValueError('stale reference')
+ if height<344 or h<344:raise ValueError('syncing')
+ if not isinstance(bhash,str) or len(bhash)!=64 or len(bytes.fromhex(bhash))!=32:raise ValueError('stale reference')
+ if gethash(344)!="6319c790e94190c35d6efe0c1fdee7ce714e410ebc990d5bd39cd3113eacb896" or gethash(204)!=branch:raise ValueError('branch mismatch')
+ # The peer supplies liveness. Only the full node selects a validated branch.
+ if not any(p.get('handshake') and not p.get('inbound',True) and p.get('addr')=='127.0.0.1:17353' for p in peers):raise ValueError('peer gap')
+ if min(height,h)<384:raise ValueError('syncing')
+ if gethash(359)!='0cb5ccbf132a851fd29d61d7338bc1947660d8cac3380c241a9c69b175a90b66' or gethash(384)!='f1332ebb7b417d152cc0fe9d10d6c1484b4b70e445114e510278180aaa7b044d':raise ValueError('branch mismatch')
+ check_gap(h,height,bhash)
+ if gethash(height)!=bhash:raise ValueError('branch mismatch')
+ # Bound speculative work to five children of the verified peer.
+ if h-height>=5:raise CatchUp(h-4)
+ tip=bytes.fromhex(i['bestblockhash'])
+ if len(tip)!=32 or gethash(h)!=tip.hex():raise ValueError('tip changed')
+ return tip,h,height
+from concurrent.futures import ThreadPoolExecutor
+healthpool=ThreadPoolExecutor(max_workers=3)
+def sources():
+ refs=[]
+ for path in ('/run/nb-reference/tip','/run/nb-primary391/tip'):
+  try:
+   h,k,t,m=json.loads(pathlib.Path(path).read_text())
+   if type(h)!=int or h<384 or len(k)!=64 or bytes.fromhex(k).hex()!=k or not 0<=time.monotonic()-m<=60 or not -2<=time.time()-t<=65:raise ValueError()
+  except Exception:raise ValueError('stale reference') from None
+  refs.append((h,k,t,m))
+ return refs
+def plan(refs):
+ info=rpc('getinfo')
+ h=info['blocks']
+ if info['network']!='mainnet' or any(info[k] for k in ('initialsync','unchecked','warnings','workheld')):return
+ if not any(p.get('handshake') and not p.get('inbound',True) and p.get('addr')=='127.0.0.1:17353' for p in rpc('getpeerinfo')):return
+ if rpc('getblockhash',391)!='f3ed2a1ce4bfe6f37a41af1ed1f21f8d6c0544f1367e060feb1163d650bfa235':return
+ low,high=sorted(refs,key=lambda r:r[0])
+ if low[0]<=391 or high[0]-low[0]>20:return
+ # Require a locally stored competing tip and both sources on that same path.
+ candidates=[x for x in rpc('getchaintips') if x['status']=='valid-fork' and x['height']>=max(392,h-5)]
+ if len(candidates)!=1:return
+ x=candidates[0]
+ if (x['height'],x['hash'])!=high[:2] or not 1<=x['branchlen']<=26:return
+ common=x['height']-x['branchlen']
+ if common<391 or not 1<=h-common<=6 or low[0]<=common:return
+ k=x['hash']
+ for n in range(x['height'],common,-1):
+  if n==low[0] and k!=low[1]:return
+  b=rpc('getblock',k,True)
+  if b['hash']!=k or b['height']!=n or b['mainchain']:return
+  k=b['parent']
+ if rpc('getblockhash',common)!=k:return
+ old=rpc('getblockhash',common+1)
+ return common+1,old,info['bestblockhash'],low[1],high[1]
+class Follow:
+ def __init__(self):
+  self.prev=None;self.next=0
+ def poll(self):
+  if time.monotonic()<self.next:return
+  self.next=time.monotonic()+4
+  try:
+   refs=sources()
+   stamps=[r[3] for r in refs]
+   if self.prev and not all(v>w for v,w in zip(stamps,self.prev[1])):return
+   p=plan(refs)
+   if not p:self.prev=None;return
+   if not self.prev or self.prev[0][:3]!=p[:3] or time.monotonic()-min(self.prev[1])>90:
+    self.prev=p,stamps;return
+   self.prev=None
+   n,old,local,_,target=p
+   if rpc('getinfo')['bestblockhash']!=local or rpc('getblockhash',n)!=old or sources()!=refs:return
+   if os.pread(modefd,1,0)!=b'P' or not pathlib.Path('/run/nb-resume355').exists():return
+   self.next=time.monotonic()+90
+   print('Local branch return',n,old,target,flush=True)
+   rpc('invalidateblock',old)
+  except Exception:self.prev=None
+
+def check_once():
+ ref,primary=sources()
+ info=rpc('getinfo')
+ # Check independent local anchors and peer connectivity concurrently. Read tip last.
+ jobs=[healthpool.submit(rpc,'getpeerinfo'),healthpool.submit(rpc,'getblockhash',344),healthpool.submit(rpc,'getblockhash',204)]
+ peers,a344,a204=[j.result() for j in jobs]
+ def get(n):
+  if n==344:return a344
+  if n==204:return a204
+  return rpc('getblockhash',n)
+ check_gap(info['blocks'],primary[0],primary[1])
+ if get(primary[0])!=primary[1]:raise ValueError('branch mismatch')
+ if info['blocks']-primary[0]>=20:raise ValueError('syncing')
+ return eligible(info,peers,ref,get,time.time(),time.monotonic())
+def verified_tip():
+ try:return check_once()
+ except ValueError as e:
+  if str(e)!='tip changed':raise
+  return check_once()
+def checked_tip(hold):
+ tip,h,reference=verified_tip()
+ hold.confirm(h,time.monotonic(),lambda n:rpc('getblockhash',n))
+ return tip,h,reference
+anchor=None
+def permit(frame,parent):
+ return bool(parent and frame and (frame[0]!=2 or (len(frame)>=46 and frame[14:46]==parent)))
+def current_job(frame):
+ tip,h,_=verified_tip()
+ if permit(frame,tip):return True
+ # v5 share-only job, as in nb-work::template::make_sibling_job.
+ if (len(frame)<276 or frame[0]!=2 or frame[9]!=1 or frame[10:14]!=(1).to_bytes(4,'little')
+     or frame[64:96]!=bytes(32) or not any(frame[96:128])
+     or int.from_bytes(frame[-108:-104],'little')!=h
+     or int.from_bytes(frame[-104:-96],'little')<=time.time()):return False
+ parent=rpc('getblockhash',h-1)
+ return frame[14:46].hex()==parent and verified_tip()[:2]==(tip,h)
+async def buffered_jobs(src,dst):
+ # Read ahead per miner so a slow link doesn't block other miners' updates.
+ # Dispatch still checks the parent after draining the preceding model.
+ q=a.Queue(maxsize=16384)
+ pending=0
+ async def read():
+  nonlocal pending
+  while True:
+   head=await src.readexactly(4)
+   n=int.from_bytes(head,'little')
+   if not 1<=n<=2097152:return
+   frame=await src.readexactly(n)
+   pending+=n+4
+   if pending>1536*1024**2:raise OverflowError("slow miner backlog")
+   q.put_nowait((head,frame))
+ async def send():
+  nonlocal pending
+  while True:
+   head,frame=await q.get()
+   while good and 8<time.monotonic()-good<50 and os.pread(modefd,1,0)==b'S':await a.sleep(.25)
+   if not good or time.monotonic()-good>8 or os.pread(modefd,1,0)!=b'S':return
+   if frame[0]==2:
+    valid=await a.to_thread(current_job,frame)
+    if not good or os.pread(modefd,1,0)!=b'S':return
+    if not valid:
+     pending-=len(frame)+4
+     continue
+   dst.write(head+frame)
+   await dst.drain()
+   pending-=len(frame)+4
+ tasks=[a.create_task(read()),a.create_task(send())]
+ try:
+  await a.wait(tasks,return_when=a.FIRST_COMPLETED)
+ finally:
+  for j in tasks:j.cancel()
+  await a.gather(*tasks,return_exceptions=True)
+good=0
+async def monitor():
+ global good,anchor
+ pause=Pause()
+ hold=SyncHold()
+ prev=None
+ follow=Follow()
+ while True:
+  try:
+   if os.pread(modefd,1,0)!=b'S':hold=SyncHold()
+   tip,height,reference=await a.to_thread(checked_tip,hold)
+   pause.clear(reference)
+   mode=os.pread(modefd,1,0)
+   if mode not in (b'P',b'S'):raise ValueError('mode')
+   ok=mode==b'S'
+   if ok and hold.deadline is not None:
+    print('Recovered verified solo work at height',height,flush=True)
+   hold=SyncHold()
+   anchor=tip if ok else None
+   good=time.monotonic() if ok else 0
+   state=(ok,height,reference,mode.decode())
+  except Exception as ex:
+   good=0;anchor=None
+   requested=os.pread(modefd,1,0)==b'S'
+   if requested and hold.wait(ex,time.monotonic()):
+    state=('waiting for local validation',ex.height)
+   elif requested and hold.deadline is None and pause.waiting(ex,time.monotonic()):
+    state=('waiting for matching block',pause.goal)
+   else:
+    pause=Pause()
+    hold=SyncHold()
+    os.pwrite(modefd,b"P",0);state=str(ex) if type(ex)==ValueError and str(ex) in ("stale reference","branch mismatch","peer gap","syncing","node not ready","sync timeout") else type(ex).__name__
+  if state=='branch mismatch':
+   if prev!=state:print(state,flush=True);prev=state
+   await a.to_thread(follow.poll)
+  else:follow.prev=None
+  if prev!=state:print(state,flush=True);prev=state
+  await a.sleep(2 if good else 1)
+async def pipe(r,w):
+ while b:=await r.read(65536):
+  w.write(b)
+  await w.drain()
+async def serve(r,w,port=7351):
+ s=None;tasks=[]
+ try:
+  if not good or time.monotonic()-good>8:return
+  t,s=await a.open_connection('127.0.0.1',port)
+  tasks=[a.create_task(pipe(r,s)),a.create_task(buffered_jobs(t,w))]
+  while good and time.monotonic()-good<50 and os.pread(modefd,1,0)==b'S':
+   done,_=await a.wait(tasks,timeout=1,return_when=a.FIRST_COMPLETED)
+   if done:break
+ finally:
+  for job in tasks:job.cancel()
+  await a.gather(*tasks,return_exceptions=True)
+  if s:s.close()
+  w.close()
+async def main():
+ srv=await a.start_server(serve,'127.0.0.1',17551)
+ guest=await a.start_server(lambda r,w:serve(r,w,17553),'127.0.0.1',17554)
+ await monitor()
+a.run(main())

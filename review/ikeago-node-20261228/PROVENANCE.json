@@ -1,0 +1,30 @@
+{
+  "checked_at": "2026-12-29T01:07:30.777258+00:00",
+  "main": "fe5894a200833df74d44d73c5993e3f50ec0fea7",
+  "release": "v1.1.2",
+  "base_v112": "1dff6368bed0fa513a23c5b0be5c71e8d1639498",
+  "local_build_sha256": "28ec6d112962342b20c0193e6c02d0d50138c93eeb43f472ceaca915d51f41b7",
+  "snapshot_base": "9a75a474ee92492a54fdfd1682dda77c2ba3586e",
+  "snapshot_files": 309,
+  "changed_source_files": [
+    "node/crates/nb-chain/src/model.rs",
+    "node/crates/nb-chain/src/state.rs",
+    "node/crates/nb-chain/src/state/snapshot.rs",
+    "node/crates/nb-chain/src/tests.rs",
+    "node/crates/nb-node/src/daemon.rs",
+    "node/crates/nb-node/src/miners.rs",
+    "node/crates/nb-node/src/node.rs",
+    "node/crates/nb-node/src/p2p.rs",
+    "node/crates/nb-node/src/p2p/tests.rs",
+    "node/crates/nb-node/src/shares.rs",
+    "node/crates/nb-node/src/startup.rs",
+    "node/crates/nb-node/tests/p2p_sync.rs",
+    "node/crates/nb-node/tests/reorg_memory.rs",
+    "node/crates/nb-node/tests/work_service.rs",
+    "node/crates/nb-pow/build.rs",
+    "node/crates/nb-pow/src/cuda/eval.rs",
+    "pow/cuda/neuralhash_cuda.cu",
+    "pow/ref/neuralhash.c"
+  ],
+  "scope": "Full upstream source repository at snapshot_base, with deployed node/pow/params/vectors files overlaid. Excludes build outputs, chain data, wallet files, credentials, machine service files and later independent miner experiments."
+}

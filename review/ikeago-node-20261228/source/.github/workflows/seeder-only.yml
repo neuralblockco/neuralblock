@@ -1,0 +1,31 @@
+name: seeder-only
+
+# Dispatch-only, NO test gate: builds just nb-seeder (Linux x86_64) for a fast relay-seeder deploy.
+# The node's own CI (ci.yml / fast-node.yml) gates releases; this is a quick binary for our seed infra.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seeder:
+    name: nb-seeder (Linux x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Build nb-seeder
+        run: |
+          NB_CARGO_ARGS="--bin nb-seeder" bash scripts/release-build.sh
+          mkdir -p dist/seeder
+          cp node/target/release/nb-seeder dist/seeder/
+          (cd dist/seeder && sha256sum nb-seeder > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-seeder-linux-x86_64
+          path: dist/seeder/
+          retention-days: 14

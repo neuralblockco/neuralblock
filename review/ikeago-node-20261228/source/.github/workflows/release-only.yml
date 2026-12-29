@@ -1,0 +1,59 @@
+name: release-only
+
+# Dispatch-only, NO test gate (tests passed on this code in the last fast-node run). The CUDA nb-node (GPU node)
+# and the plain Linux binaries build as INDEPENDENT PARALLEL jobs, so the CUDA binary starts building immediately
+# and never waits on the Linux build or any test stage.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda:
+    name: CUDA nb-node (GPU node) - immediate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: CUDA toolkit 12.9 (compiler and static runtime only)
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9
+          echo /usr/local/cuda-12.9/bin >> "$GITHUB_PATH"
+          echo CUDA_PATH=/usr/local/cuda-12.9 >> "$GITHUB_ENV"
+      - name: CUDA nb-node (GPU node)
+        run: |
+          nvcc --version | tail -1
+          NB_CARGO_ARGS="-p nb-node --features nb-node/cuda" bash scripts/release-build.sh
+          mkdir -p dist/gpu && cp node/target/release/nb-node dist/gpu/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-node-linux-x86_64-cuda
+          path: dist/gpu/
+          retention-days: 14
+
+  linux:
+    name: Plain Linux x86_64 binaries (node, wallet, cpu-miner, seeder)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Plain Linux x86_64 binaries
+        run: |
+          NB_CARGO_ARGS="--bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder" bash scripts/release-build.sh
+          mkdir -p dist/linux-x86_64
+          cp node/target/release/{nb-node,nb-wallet,nb-miner-cpu,nb-seeder} dist/linux-x86_64/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nb-linux-x86_64
+          path: dist/linux-x86_64/
+          retention-days: 14
