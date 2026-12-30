@@ -66,6 +66,20 @@ fn cached(slot: &FramesSlot, id: [u8; 32], build: impl FnOnce(&mut Vec<u8>)) -> 
 }
 
 impl FramesCache {
+    // Never wait for an encode before sending STOP. Only reuse an exact
+    // precomputed match. The previous pair may have moved to the current slot.
+    pub(crate) fn ready_delta(&self, from: [u8; 32], to: [u8; 32], steps: u32) -> Option<Arc<Vec<u8>>> {
+        [&self.next_delta, &self.delta].into_iter().find_map(|slot| {
+            let item = slot.try_lock().ok()?;
+            item.as_ref().filter(|(key, _)| *key == (from, to, steps)).map(|(_, v)| v.clone())
+        })
+    }
+    pub(crate) fn ready_bind(&self, root: [u8; 32]) -> Option<Arc<Vec<u8>>> {
+        [&self.next_bind, &self.bind].into_iter().find_map(|slot| {
+            let item = slot.try_lock().ok()?;
+            item.as_ref().filter(|(key, _)| *key == root).map(|(_, v)| v.clone())
+        })
+    }
     pub(crate) fn claim(&self, id: [u8; 32]) -> bool {
         self.prepared.lock().unwrap_or_else(|e| e.into_inner()).replace(id) != Some(id)
     }
@@ -250,6 +264,15 @@ impl MinerSet {
                         };
                         let mut stream = s.writer.lock().expect("miner writer");
                         if !fresh() {
+                            // A staged update replaces the ordinary STOP. Preserve it
+                            // even when the associated data is no longer current.
+                            if let Some(first) = parts.first()
+                                && **first == nb_work::frame(nb_work::MSG_STOP, &[])
+                                && let Err(e) = stream.write_all(first).and_then(|_| stream.flush())
+                            {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                return Err(e);
+                            }
                             return Ok(());
                         }
                         let result = parts.iter().try_for_each(|f| stream.write_all(f)).and_then(|_| stream.flush());
@@ -406,6 +429,33 @@ mod delivery_measure {
         time::{Duration, Instant},
     };
     #[test]
+    fn stale_stage_preserves_stop_without_sending_data_or_advancing_inventory() {
+        let set = MinerSet::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let w = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut r = listener.accept().unwrap().0;
+        r.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let id = set.add(Arc::new(Mutex::new(w)));
+        let stop = nb_work::frame(nb_work::MSG_STOP, &[]);
+        set.push_shared(
+            1,
+            None,
+            None,
+            |_, mut have| {
+                have.model = Some([3; 32]);
+                Some((vec![Arc::new(stop.clone()), Arc::new(vec![123])], have))
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(set.sessions.lock().unwrap()[&id].have.model.is_none());
+        set.push_shared(1, None, None, |_, have| Some((vec![Arc::new(vec![42])], have)), || true).unwrap();
+        let mut buf = vec![0; stop.len() + 1];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [stop, vec![42]].concat());
+    }
+
+    #[test]
     fn shared_prefix_preserves_each_session_lane() {
         let set = MinerSet::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -486,6 +536,16 @@ fn preparing_following_tip_preserves_pending_delivery_bytes() {
     state.connect_block(&b).unwrap();
     let following = state.tip_state();
     warm.prepare(&following);
+    let to = previous.stepped.weights_id();
+    assert!(Arc::ptr_eq(&warm.ready_delta(previous.weights_id, to, previous.steps).unwrap(), &prepared_delta));
+    assert!(Arc::ptr_eq(&warm.ready_bind(previous.bind_next.root).unwrap(), &prepared_bind));
+    assert!(warm.ready_delta(previous.weights_id, to, previous.steps + 1).is_none());
+    assert!(warm.ready_delta([0; 32], to, previous.steps).is_none());
+    assert!(warm.ready_bind([0; 32]).is_none());
+    {
+        let _busy = warm.delta.lock().unwrap();
+        assert!(warm.ready_delta(previous.weights_id, to, previous.steps).is_none());
+    }
     let delivered_delta = warm.delta(&previous, previous.stepped.weights_id());
     let delivered_bind = warm.bind(&previous.bsum_next, previous.bind_next.root);
     assert!(Arc::ptr_eq(&prepared_delta, &delivered_delta), "must reuse prior encoded delta");

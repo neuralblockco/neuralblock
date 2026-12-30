@@ -1370,6 +1370,15 @@ impl Node {
     /// Builds a work-service job on the tip for the given miner lock and lane; `now` is Unix seconds and sets
     /// `time_start`. Returns the job id.
     pub fn make_job(&self, miner_lock: [u8; 32], lane: u8, now: u64) -> Result<u64, String> {
+        self.make_job_tracking_wait(miner_lock, lane, now, &mut None)
+    }
+    fn make_job_tracking_wait(
+        &self,
+        miner_lock: [u8; 32],
+        lane: u8,
+        now: u64,
+        waiting: &mut Option<[u8; 32]>,
+    ) -> Result<u64, String> {
         if self.is_ledger() {
             return Err("a ledger node cannot mine: it holds no bound sum".into());
         }
@@ -1380,7 +1389,11 @@ impl Node {
         let r = {
             let mut inner = self.lock_inner();
             let NodeInner { state, mempool, work, .. } = &mut *inner;
-            work.make_job(state, mempool, miner_lock, lane, now)
+            let result = work.make_job(state, mempool, miner_lock, lane, now);
+            if result.is_err() {
+                *waiting = work.wanted_tip();
+            }
+            result
         };
         self.compute_wanted_commitment();
         r
@@ -1527,6 +1540,49 @@ impl Node {
         })
     }
 
+    // The child template still needs its commitment. A connected miner
+    // already holding the parent can verify the tip's data in the meantime.
+    // No job, target, payout or nonce range is created here.
+    fn stage_verified_tip(&self, tip: [u8; 32], have: Have) -> Option<(crate::miners::Parts, Have)> {
+        if have.model.is_none() || std::env::var("NB_STAGE_VERIFIED_TIP").as_deref() != Ok("1") {
+            return None;
+        }
+        if self.committing.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|(id, _)| *id != tip) {
+            return None;
+        }
+        let (on, parent) = {
+            let inner = self.lock_inner();
+            let state = &inner.state;
+            if state.tip_id() != tip {
+                return None;
+            }
+            (state.tip_state(), state.state_at(state.height().checked_sub(1)?)?)
+        };
+        if have.model != Some(parent.weights_id) || !Arc::ptr_eq(&on.model, &parent.stepped) {
+            return None;
+        }
+        let mut parts = vec![Arc::new(nb_work::frame(nb_work::MSG_STOP, &[]))];
+        let mut held = have;
+        if have.model != Some(on.weights_id) {
+            if Arc::ptr_eq(&parent.stepped, &parent.model) {
+                return None;
+            }
+            parts.push(self.frames_cache.ready_delta(parent.weights_id, on.weights_id, parent.steps)?);
+            held.model = Some(on.weights_id);
+        }
+        if on.bind.root != [0; 32] && have.bind != Some(on.bind.root) {
+            parts.push(self.frames_cache.ready_bind(on.bind.root)?);
+            held.bind = Some(on.bind.root);
+        }
+        // push_shared rechecks job_fresh with the writer locked and records
+        // the new inventory only on a complete write to this session revision.
+        if parts.len() == 1 {
+            return None;
+        }
+        trace_work("staging verified tip data before job");
+        Some((parts, held))
+    }
+
     fn work_parts(&self, id: u64, have: Have) -> Option<(crate::miners::Parts, Have)> {
         // Under the lock only the job and shared references to its state and its parent's; the frames are built after.
         let (job, weights_id, bind_root, on, parent) = {
@@ -1633,7 +1689,12 @@ impl Node {
             blocked,
             None,
             |lane, have: Have| {
-                let id = self.make_job(lock, lane, now()).ok()?;
+                let mut waiting = None;
+                let id = match self.make_job_tracking_wait(lock, lane, now(), &mut waiting) {
+                    Ok(id) => id,
+                    Err(_) if waiting == Some(tip) => return self.stage_verified_tip(tip, have),
+                    Err(_) => return None,
+                };
                 let out = self.work_parts(id, have);
                 let data = self.lock_inner().work.job(id).map(|t| t.job.dataset_id).unwrap_or_default();
                 trace_work(&format!(
@@ -1952,4 +2013,118 @@ impl Node {
         }
         n
     }
+}
+
+#[test]
+fn staging_only_sends_checked_cached_data_for_the_exact_tip() {
+    use nb_chain::demo;
+    use nb_work::frames::{FrameOut, ModelChannel, Taken, parse_frame};
+    let mut network = crate::regtest();
+    network.chain = demo::regtest_params_no_growth(network.chain.genesis_time);
+    network.chain.share_ratio = [4, 2];
+    network.chain.min_shares_from = Some(3);
+    let mut state = ChainState::from_genesis(network.chain.clone(), network.genesis.clone()).unwrap();
+    state.verify_pow = false;
+    let dir = std::env::temp_dir().join(format!("nb-stage-{}-{}", std::process::id(), now()));
+    std::fs::create_dir(&dir).unwrap();
+    let node = Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: false, ledger: false }).unwrap();
+    let mut pending = vec![];
+    for i in 0..4 {
+        let spacing = if i == 0 { now().saturating_sub(1860 + state.tip_time()).max(1) } else { 600 };
+        let (block, extra) = demo::mine(&state, 0, vec![], state.valid_shares(pending), spacing, 4);
+        state.connect_block(&block).unwrap();
+        node.accept_block(block).unwrap();
+        pending = extra;
+    }
+    let tip = node.tip_id();
+    let (parent, on) = {
+        let inner = node.lock_inner();
+        (inner.state.state_at(3).unwrap(), inner.state.tip_state())
+    };
+    let have = Have { model: Some(parent.weights_id), bind: Some(parent.bind.root) };
+    assert!(node.stage_verified_tip(tip, have).is_none());
+    *node.committing.lock().unwrap() = Some((tip, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    assert!(node.stage_verified_tip(tip, have).is_none());
+    node.frames_cache.prepare(&parent);
+    assert!(node.stage_verified_tip(tip, Have::default()).is_none());
+    assert!(node.stage_verified_tip([0; 32], have).is_none());
+    assert!(node.stage_verified_tip(tip, Have { model: Some([2; 32]), bind: None }).is_none());
+    let result = node.stage_verified_tip(tip, have);
+    if std::env::var("NB_STAGE_VERIFIED_TIP").as_deref() == Ok("1") {
+        let (parts, after) = result.unwrap();
+        assert_eq!(*parts[0], nb_work::frame(nb_work::MSG_STOP, &[]));
+        assert_eq!(after.model, Some(on.weights_id));
+        assert_eq!(after.bind, Some(on.bind.root));
+        let mut receiver = ModelChannel::default();
+        receiver.add_model(parent.weights_id, parent.model.clone());
+        for part in &parts[1..] {
+            let mut data = part.as_slice();
+            while !data.is_empty() {
+                let FrameOut::Message { msg_type, payload, consumed } = parse_frame(data).unwrap() else {
+                    panic!("incomplete frame")
+                };
+                assert!(ModelChannel::carries(msg_type));
+                assert!(!matches!(receiver.take(msg_type, payload).unwrap(), Taken::DeltaUnusable { .. }));
+                data = &data[consumed..];
+            }
+        }
+        assert!(receiver.model(&on.weights_id).is_some());
+        assert!(receiver.sum(&on.bind.root).is_some());
+        assert!(node.stage_verified_tip(tip, after).is_none());
+    } else {
+        assert!(result.is_none());
+    }
+    // Hold the commitment pending for one dispatch. Simulate a miner that
+    // already received the parent, then let the real worker finish the job.
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    node.set_miner_lock(demo::MINER_LOCK);
+    node.accept_peer_shares(state.tip().header.parent, &pending, None, None).unwrap();
+    let min = node.min_shares_next(now()).kmin;
+    assert!(min > 0 && node.round_held() >= min);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut reader = listener.accept().unwrap().0;
+    reader.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let session = node.register_miner(Arc::new(std::sync::Mutex::new(writer)));
+    node.miners.push_shared(1, None, None, |_, _| Some((vec![], have)), || true).unwrap();
+    node.push_job_to_miners();
+    let mut receiver = ModelChannel::default();
+    receiver.add_model(parent.weights_id, parent.model.clone());
+    let mut read_frame = || {
+        let mut len = [0; 4];
+        reader.read_exact(&mut len).unwrap();
+        let mut bytes = vec![0; u32::from_le_bytes(len) as usize];
+        reader.read_exact(&mut bytes).unwrap();
+        bytes
+    };
+    assert_eq!(read_frame(), vec![nb_work::MSG_STOP]);
+    let enabled = std::env::var("NB_STAGE_VERIFIED_TIP").as_deref() == Ok("1");
+    if enabled {
+        while receiver.model(&on.weights_id).is_none() || receiver.sum(&on.bind.root).is_none() {
+            let msg = read_frame();
+            assert!(ModelChannel::carries(msg[0]));
+            receiver.take(msg[0], &msg[1..]).unwrap();
+        }
+    }
+    *node.committing.lock().unwrap() = None;
+    node.push_job_to_miners();
+    assert_eq!(read_frame(), vec![nb_work::MSG_STOP]);
+    loop {
+        let msg = read_frame();
+        if !enabled && ModelChannel::carries(msg[0]) {
+            receiver.take(msg[0], &msg[1..]).unwrap();
+            continue;
+        }
+        assert_eq!(msg[0], nb_work::MSG_JOB);
+        let job = nb_work::frames::Job::decode(&msg[1..]).unwrap();
+        assert_eq!(job.parent, tip);
+        assert!(node.job_summary(job.id).unwrap().2 >= min);
+        assert!(receiver.model(&job.weights_id).is_some());
+        assert!(receiver.sum(&job.bind_root).is_some());
+        break;
+    }
+    node.unregister_miner(session);
+    drop(node);
+    std::fs::remove_dir_all(dir).unwrap();
 }
