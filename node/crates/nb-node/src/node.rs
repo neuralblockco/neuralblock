@@ -762,13 +762,13 @@ impl Node {
     pub fn send_job_to(&self, session: u64, miner_lock: [u8; 32]) -> std::io::Result<()> {
         let (lanes, blocked) = self.lanes_for_jobs();
         let tip = self.tip_id();
-        self.miners.push_jobs(
+        self.miners.push_shared(
             lanes,
             blocked,
             Some(session),
             |lane, have| {
                 let id = self.current_job(miner_lock, lane, now()).ok()?;
-                self.work_frames(id, have)
+                self.work_parts(id, have)
             },
             || self.job_fresh(&tip),
         )
@@ -1025,7 +1025,15 @@ impl Node {
         crate::mem::trim();
         trace_rss(&format!("block {} at height {height}: checked", short(&id)));
         if !self.is_ledger() {
-            self.after_block_checked(&block, height, &keys, unseen, states.1.clone(), checked_at.elapsed());
+            let elapsed = checked_at.elapsed();
+            if elapsed.as_millis() >= 100 {
+                eprintln!(
+                    "nb-node: validation height {height} shares {} elapsed {} ms",
+                    block.shares.len(),
+                    elapsed.as_millis()
+                );
+            }
+            self.after_block_checked(&block, height, &keys, unseen, states.1.clone(), elapsed);
         }
 
         // Another thread may have accepted the same block while the lock was free.
@@ -1510,6 +1518,16 @@ impl Node {
     /// the whole model. The bound sum: nothing when held or empty, else its frames, packed (`bind_frames_into`). Sending
     /// the whole model and the raw sum would cost 483 MB per tip at P6, about 1.1 GB at S6.
     pub fn work_frames(&self, id: u64, have: Have) -> Option<(Vec<u8>, Have)> {
+        self.work_parts(id, have).map(|(parts, held)| {
+            let mut all = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+            for part in parts {
+                all.extend_from_slice(&part)
+            }
+            (all, held)
+        })
+    }
+
+    fn work_parts(&self, id: u64, have: Have) -> Option<(crate::miners::Parts, Have)> {
         // Under the lock only the job and shared references to its state and its parent's; the frames are built after.
         let (job, weights_id, bind_root, on, parent) = {
             let inner = self.lock_inner();
@@ -1529,19 +1547,19 @@ impl Node {
                     && !Arc::ptr_eq(&p.stepped, &p.model)
             });
             match base {
-                Some(p) => frames.extend_from_slice(&self.frames_cache.delta(&p, weights_id)),
-                None => frames.extend_from_slice(&self.frames_cache.model(&on.model, weights_id)),
+                Some(p) => frames.push(self.frames_cache.delta(&p, weights_id)),
+                None => frames.push(self.frames_cache.model(&on.model, weights_id)),
             }
             now.model = Some(weights_id);
         }
         if bind_root != [0; 32] && have.bind != Some(bind_root) {
-            frames.extend_from_slice(&self.frames_cache.bind(&on.bsum, bind_root));
+            frames.push(self.frames_cache.bind(&on.bsum, bind_root));
             now.bind = Some(bind_root);
         }
         if !frames.is_empty() {
-            trace_rss(&format!("work frames built ({} bytes)", frames.len()));
+            trace_rss(&format!("work frames built ({} bytes)", frames.iter().map(|f| f.len()).sum::<usize>()));
         }
-        frames.extend_from_slice(&job);
+        frames.push(Arc::new(job));
         Some((frames, now))
     }
 
@@ -1609,20 +1627,21 @@ impl Node {
             return;
         }
         let (lanes, blocked) = self.lanes_for_jobs();
-        let r = self.miners.push_jobs(
+        let started = std::time::Instant::now();
+        let r = self.miners.push_shared(
             lanes,
             blocked,
             None,
             |lane, have: Have| {
                 let id = self.make_job(lock, lane, now()).ok()?;
-                let out = self.work_frames(id, have);
+                let out = self.work_parts(id, have);
                 let data = self.lock_inner().work.job(id).map(|t| t.job.dataset_id).unwrap_or_default();
                 trace_work(&format!(
                     "job pushed: height {}, tip {}, lane {lane}, data {}, {} bytes{}",
                     height + 1,
                     short(&tip),
                     short(&data),
-                    out.as_ref().map_or(0, |(f, _)| f.len()),
+                    out.as_ref().map_or(0, |(f, _)| f.iter().map(|v| v.len()).sum::<usize>()),
                     match out.as_ref().map(|(_, now)| (now.model != have.model, now.bind != have.bind)) {
                         Some((true, true)) => " with the model and the bound sum",
                         Some((true, false)) => " with the model",
@@ -1639,6 +1658,36 @@ impl Node {
                 "job push on tip {} (height {height}): a write failed (the session closes)",
                 short(&tip)
             ));
+        }
+        if started.elapsed().as_millis() >= 100 {
+            eprintln!(
+                "nb-node: dispatch height {height} sessions {} elapsed {} ms",
+                self.miner_count(),
+                started.elapsed().as_millis()
+            );
+        }
+        // Deliberately keep queued references weak; superseded work cannot pin old models.
+        let current = {
+            let inner = self.lock_inner();
+            (inner.state.tip_id() == tip).then(|| inner.state.tip_state())
+        };
+        if let Some(st) = current
+            && st.model.profile().active_params() > 1_000_000
+            && !st.next_pending
+            && self.frames_cache.claim(tip)
+        {
+            let weak = Arc::downgrade(&st);
+            let node = self.clone();
+            crate::mem::on_worker(
+                "frame-prep",
+                Box::new(move || {
+                    if let Some(st) = weak.upgrade()
+                        && node.tip_id() == tip
+                    {
+                        node.frames_cache.prepare(&st);
+                    }
+                }),
+            );
         }
         // The frames (up to 1.1 GB at S6 when the weights changed) are freed.
         crate::mem::trim();

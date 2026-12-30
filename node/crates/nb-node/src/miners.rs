@@ -20,6 +20,7 @@ struct Session {
     lane: u8,
     /// The model and bound sum the session holds (what was last sent to it).
     have: Have,
+    revision: u64,
 }
 
 /// What a miner session holds: the weights id of its model and the root of its bound sum. They are tracked apart: a
@@ -38,11 +39,16 @@ pub struct Have {
 #[derive(Default)]
 pub struct FramesCache {
     model: FramesSlot,
-    delta: FramesSlot,
+    delta: Mutex<Option<DeltaEntry>>,
+    next_delta: Mutex<Option<DeltaEntry>>,
+    next_bind: FramesSlot,
+    prepared: Mutex<Option<[u8; 32]>>,
     bind: FramesSlot,
 }
 
 /// One cached entry: the id it was built for and its frames.
+type DeltaEntry = (([u8; 32], [u8; 32], u32), Arc<Vec<u8>>);
+pub(crate) type Parts = Vec<Arc<Vec<u8>>>;
 type FramesSlot = Mutex<Option<([u8; 32], Arc<Vec<u8>>)>>;
 
 fn cached(slot: &FramesSlot, id: [u8; 32], build: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
@@ -60,6 +66,9 @@ fn cached(slot: &FramesSlot, id: [u8; 32], build: impl FnOnce(&mut Vec<u8>)) -> 
 }
 
 impl FramesCache {
+    pub(crate) fn claim(&self, id: [u8; 32]) -> bool {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner()).replace(id) != Some(id)
+    }
     /// The whole model `m` (weights id `id`).
     pub fn model(&self, m: &nb_pow::neuralhash::State, id: [u8; 32]) -> Arc<Vec<u8>> {
         cached(&self.model, id, |out| {
@@ -70,21 +79,61 @@ impl FramesCache {
 
     /// The coded update of `p`'s step, which leads to the model with weights id `to` (`p.stepped`).
     pub fn delta(&self, p: &nb_chain::BlockState, to: [u8; 32]) -> Arc<Vec<u8>> {
-        cached(&self.delta, to, |out| {
+        let key = (p.weights_id, to, p.steps);
+        let mut current = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, f)) = current.as_ref().filter(|(k, _)| *k == key) {
+            return f.clone();
+        }
+        let prepared = self.next_delta.lock().unwrap_or_else(|e| e.into_inner());
+        let f = prepared.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        drop(prepared);
+        let frames = f.unwrap_or_else(|| {
             let d = nb_work::frames::Delta::of(&p.model, &p.stepped, p.steps);
-            nb_work::frames::delta_frames_into(&d, out);
-            // The whole model's frames: 3 bytes per weight (W16 and u_last) plus their small heads.
-            let whole: usize = p.stepped.profile().tensors().iter().map(|t| 3 * t.len()).sum();
-            crate::node::trace_work(&format!(
-                "frames size: coded update {} bytes, whole model {} bytes",
-                out.len(),
-                whole
-            ));
-        })
+            let mut v = Vec::new();
+            nb_work::frames::delta_frames_into(&d, &mut v);
+            Arc::new(v)
+        });
+        *current = Some((key, frames.clone()));
+        frames
+    }
+
+    // The validated parent determines a child's weights and bound sum. Only prepare bytes.
+    // Never construct the child job, select a payout, or issue work ahead of validation.
+    pub(crate) fn prepare(&self, p: &nb_chain::BlockState) {
+        p.prepare_next_identity();
+        if !Arc::ptr_eq(&p.model, &p.stepped) && Arc::ptr_eq(&p.next, &p.stepped) {
+            let d = nb_work::frames::Delta::of(&p.model, &p.stepped, p.steps);
+            let mut v = Vec::new();
+            nb_work::frames::delta_frames_into(&d, &mut v);
+            // Preserve the prior prepared update until its delayed delivery.
+            // Same lock order as delta(), and still only two retained delta entries.
+            let key = (d.from, d.to, d.hprime);
+            let mut current = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = self.next_delta.lock().unwrap_or_else(|e| e.into_inner());
+            if next.as_ref().is_some_and(|(old, _)| *old != key) {
+                *current = next.take();
+            }
+            *next = Some((key, Arc::new(v)));
+        }
+        if p.bind_next.root != [0; 32] && p.bind_next.root != p.bind.root {
+            let mut v = Vec::new();
+            nb_work::frames::bind_frames_into(&p.bsum_next, &mut v);
+            let mut current = self.bind.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = self.next_bind.lock().unwrap_or_else(|e| e.into_inner());
+            if next.as_ref().is_some_and(|(old, _)| *old != p.bind_next.root) {
+                *current = next.take();
+            }
+            *next = Some((p.bind_next.root, Arc::new(v)));
+        }
     }
 
     /// The bound sum `s` (root `root`), packed.
     pub fn bind(&self, s: &nb_pow::neuralhash::bind::BoundSum, root: [u8; 32]) -> Arc<Vec<u8>> {
+        if let Some((_, v)) =
+            self.next_bind.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == root)
+        {
+            return v.clone();
+        }
         cached(&self.bind, root, |out| {
             nb_work::frames::bind_frames_into(s, out);
             let raw = s.entries().len() * 4;
@@ -114,7 +163,10 @@ impl MinerSet {
     /// Registers one session (any lane, no model yet); the id unregisters it when the session ends.
     pub fn add(&self, writer: MinerWriter) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().expect("miner lock").insert(id, Session { writer, lane: ANY_LANE, have: Have::default() });
+        self.sessions
+            .lock()
+            .expect("miner lock")
+            .insert(id, Session { writer, lane: ANY_LANE, have: Have::default(), revision: 0 });
         id
     }
 
@@ -161,7 +213,18 @@ impl MinerSet {
         blocked: Option<u8>,
         only: Option<u64>,
         make: impl Fn(u8, Have) -> Option<(Vec<u8>, Have)>,
-        fresh: impl Fn() -> bool,
+        fresh: impl Fn() -> bool + Sync,
+    ) -> io::Result<()> {
+        self.push_shared(lanes, blocked, only, |l, h| make(l, h).map(|(v, w)| (vec![Arc::new(v)], w)), fresh)
+    }
+
+    pub(crate) fn push_shared(
+        &self,
+        lanes: usize,
+        blocked: Option<u8>,
+        only: Option<u64>,
+        make: impl Fn(u8, Have) -> Option<(Parts, Have)>,
+        fresh: impl Fn() -> bool + Sync,
     ) -> io::Result<()> {
         let sessions: Vec<(u64, Session)> = self
             .sessions
@@ -172,42 +235,56 @@ impl MinerSet {
             .map(|(id, s)| (*id, s.clone()))
             .collect();
         let mut result = Ok(());
-        for (id, s) in sessions {
-            let Some((frames, weights)) = make(Self::lane_of(id, &s, lanes, blocked), s.have) else {
-                // No job on the new tip yet: stop the session's old one, which could only find side blocks. Not an
-                // error of the session: the work service closed a miner's session when this came back as one (a test run:
-                // after invalidateblock, "submission rejected code 4", then the session closed and the miner exited).
-                let _ = write(&s.writer, &nb_work::frame(nb_work::MSG_STOP, &[]));
-                crate::node::trace_work(&format!("stop sent to miner session {id}: no job on the new tip yet"));
-                continue;
-            };
-            // The job is checked again with the session's writer held, right before its frames go out: a job made on a
-            // tip that has moved since (its frames take seconds at S6, and a push waits for the one before it) is not
-            // sent. The push for the new tip follows.
-            let written = {
-                let mut stream = s.writer.lock().expect("miner writer");
-                if !fresh() {
-                    crate::node::trace_work(&format!("job not sent to miner session {id}: the tip moved"));
-                    continue;
-                }
-                let r = stream.write_all(&frames).and_then(|()| stream.flush());
-                if r.is_err() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-                r
-            };
-            match written {
-                Ok(()) => {
-                    crate::node::trace_work(&format!("job written to miner session {id}: {} bytes", frames.len()));
-                    if let Some(s) = self.sessions.lock().expect("miner lock").get_mut(&id) {
-                        s.have = weights;
+        // Serialize template creation, then overlap bounded socket writes. A writer holds
+        // the session mutex across all parts so a result cannot split a protocol frame.
+        for group in sessions.chunks(8) {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (id, s) in group {
+                    let packet = make(Self::lane_of(*id, s, lanes, blocked), s.have);
+                    let fresh = &fresh;
+                    let send = move || -> io::Result<()> {
+                        let Some((parts, weights)) = packet.as_ref() else {
+                            let _ = write(&s.writer, &nb_work::frame(nb_work::MSG_STOP, &[]));
+                            return Ok(());
+                        };
+                        let mut stream = s.writer.lock().expect("miner writer");
+                        if !fresh() {
+                            return Ok(());
+                        }
+                        let result = parts.iter().try_for_each(|f| stream.write_all(f)).and_then(|_| stream.flush());
+                        if result.is_err() {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        drop(stream);
+                        result?;
+                        if let Some(actual) = self.sessions.lock().expect("miner lock").get_mut(id)
+                            && actual.revision == s.revision
+                        {
+                            actual.have = *weights;
+                        }
+                        Ok(())
+                    };
+                    if group.len() == 1 {
+                        if let Err(e) = send() {
+                            result = Err(e)
+                        }
+                    } else {
+                        match std::thread::Builder::new().name("nb-deliver".into()).spawn_scoped(scope, send) {
+                            Ok(h) => handles.push(h),
+                            Err(e) => {
+                                let _ = s.writer.lock().expect("miner writer").shutdown(std::net::Shutdown::Both);
+                                result = Err(e)
+                            }
+                        }
                     }
                 }
-                Err(e) => {
-                    crate::node::trace_work(&format!("job write to miner session {id} failed: {e}"));
-                    result = Err(e)
+                for h in handles {
+                    if let Err(e) = h.join().expect("delivery worker") {
+                        result = Err(e)
+                    }
                 }
-            }
+            });
         }
         result
     }
@@ -216,6 +293,7 @@ impl MinerSet {
     /// bound sum it was sent, so the next job carries the whole one again.
     pub fn need(&self, id: u64, kind: u8) {
         if let Some(s) = self.sessions.lock().expect("miner lock").get_mut(&id) {
+            s.revision = s.revision.wrapping_add(1);
             if kind == nb_work::frames::SEED_BIND {
                 s.have.bind = None;
             } else {
@@ -308,8 +386,8 @@ mod tests {
     fn any_lane_miners_avoid_a_blocked_lane() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let w = || Arc::new(Mutex::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap()));
-        let any = Session { writer: w(), lane: ANY_LANE, have: Have::default() };
-        let pinned = Session { writer: w(), lane: 0, have: Have::default() };
+        let any = Session { writer: w(), lane: ANY_LANE, have: Have::default(), revision: 0 };
+        let pinned = Session { writer: w(), lane: 0, have: Have::default(), revision: 0 };
         assert_eq!(MinerSet::lane_of(4, &any, 2, None), 0);
         assert_eq!(MinerSet::lane_of(4, &any, 2, Some(0)), 1);
         assert_eq!(MinerSet::lane_of(5, &any, 2, Some(0)), 1);
@@ -317,4 +395,110 @@ mod tests {
         assert_eq!(MinerSet::lane_of(4, &pinned, 2, Some(0)), 0, "an asked-for lane stays");
         assert_eq!(MinerSet::lane_of(4, &any, 1, Some(0)), 0, "one lane: the rule does not apply");
     }
+}
+
+#[cfg(test)]
+mod delivery_measure {
+    use super::*;
+    use std::{
+        io::Read,
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    #[test]
+    fn shared_prefix_preserves_each_session_lane() {
+        let set = MinerSet::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shared = Arc::new(vec![42u8; 1024 * 1024]);
+        let mut readers = vec![];
+        for i in 0..7u8 {
+            let w = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut r, _) = listener.accept().unwrap();
+            r.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            set.add(Arc::new(Mutex::new(w)));
+            let mut data = vec![0; shared.len() + 1];
+            readers.push(std::thread::spawn(move || {
+                if i == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                r.read_exact(&mut data).unwrap();
+                let end = Instant::now();
+                assert_eq!(data.pop(), Some((i + 1) % 7));
+                assert!(data.iter().all(|&x| x == 42));
+                end
+            }));
+        }
+        let start = Instant::now();
+        set.push_shared(
+            7,
+            None,
+            None,
+            |lane, _| {
+                let data = vec![shared.clone(), Arc::new(vec![lane])];
+                Some((data, Have::default()))
+            },
+            || true,
+        )
+        .unwrap();
+        let times: Vec<_> = readers.into_iter().map(|t| t.join().unwrap().duration_since(start).as_millis()).collect();
+        println!("arrival_ms {times:?}");
+    }
+}
+
+#[test]
+fn prepared_payload_is_identical_to_on_demand_encoding() {
+    use nb_chain::demo;
+    let mut state = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
+    let mut pending = vec![];
+    for _ in 0..3 {
+        let (b, more) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
+        state.connect_block(&b).unwrap();
+        pending = more;
+    }
+    let st = state.tip_state();
+    let warm = FramesCache::default();
+    let cold = FramesCache::default();
+    warm.prepare(&st);
+    assert!(warm.next_delta.lock().unwrap().is_some());
+    assert!(warm.next_bind.lock().unwrap().is_some());
+    let to = st.stepped.weights_id();
+    assert_eq!(warm.delta(&st, to), cold.delta(&st, to));
+    assert_eq!(warm.bind(&st.bsum_next, st.bind_next.root), cold.bind(&st.bsum_next, st.bind_next.root));
+    assert_eq!(warm.bind(&st.bsum, st.bind.root), cold.bind(&st.bsum, st.bind.root));
+}
+
+#[test]
+fn preparing_following_tip_preserves_pending_delivery_bytes() {
+    use nb_chain::demo;
+    let mut state = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
+    let mut pending = vec![];
+    for _ in 0..3 {
+        let (b, more) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
+        state.connect_block(&b).unwrap();
+        pending = more;
+    }
+    let previous = state.tip_state();
+    let warm = FramesCache::default();
+    warm.prepare(&previous);
+    let prepared_delta = warm.next_delta.lock().unwrap().as_ref().unwrap().1.clone();
+    let prepared_bind = warm.next_bind.lock().unwrap().as_ref().unwrap().1.clone();
+    let (b, _) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
+    state.connect_block(&b).unwrap();
+    let following = state.tip_state();
+    warm.prepare(&following);
+    let delivered_delta = warm.delta(&previous, previous.stepped.weights_id());
+    let delivered_bind = warm.bind(&previous.bsum_next, previous.bind_next.root);
+    assert!(Arc::ptr_eq(&prepared_delta, &delivered_delta), "must reuse prior encoded delta");
+    assert!(Arc::ptr_eq(&prepared_bind, &delivered_bind), "must reuse prior encoded bind");
+    let cold = FramesCache::default();
+    assert_eq!(delivered_delta, cold.delta(&previous, previous.stepped.weights_id()));
+    assert_eq!(delivered_bind, cold.bind(&previous.bsum_next, previous.bind_next.root));
+    assert_eq!(
+        warm.delta(&following, following.stepped.weights_id()),
+        cold.delta(&following, following.stepped.weights_id())
+    );
+    assert_eq!(
+        warm.bind(&following.bsum_next, following.bind_next.root),
+        cold.bind(&following.bsum_next, following.bind_next.root)
+    );
 }

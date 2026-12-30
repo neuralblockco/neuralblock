@@ -111,7 +111,32 @@ pub struct BlockState {
     pub assumed: bool,
 }
 
+// One immutable parent allocation only. A weak reference cannot retain model
+// arrays or match a different allocation, even across a reorganisation.
+type Identity = ([u8; 32], [u8; 32]);
+type WarmIdentity = (std::sync::Weak<State>, Identity);
+static PREPARED: std::sync::Mutex<Option<WarmIdentity>> = std::sync::Mutex::new(None);
+
 impl BlockState {
+    /// Called off the node lock for the model already computed by the verified parent.
+    pub fn prepare_next_identity(&self) {
+        if self.next_pending || self.next.is_weights_only() || Arc::ptr_eq(&self.model, &self.next) {
+            return;
+        }
+        let id = (self.next.model_root(), self.next.weights_id());
+        *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(&self.next), id));
+    }
+
+    fn cached_identity(&self) -> Option<Identity> {
+        let model = Arc::downgrade(&self.next);
+        PREPARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(weak, _)| weak.ptr_eq(&model))
+            .map(|(_, id)| *id)
+    }
+
     pub fn lanes(&self) -> usize {
         self.anchors.len()
     }
@@ -544,6 +569,7 @@ impl ChainParams {
         st_p: &BlockState,
         st_pp: &BlockState,
     ) -> Result<(BlockState, Work), ProofError> {
+        let start = std::time::Instant::now();
         let (lane, target, (work, capped), run, keyed) = self.block_shape(block, parent, height, st_p, st_pp)?;
         if let Some(src) = self.ledger.clone() {
             return self.verify_block_ledger(
@@ -559,6 +585,7 @@ impl ChainParams {
         if check && !target.admits(&self.ticket(st_p, height, lane, &block.header.attempt_key())) {
             return Err(ProofError::BadPow);
         }
+        let ticket_at = start.elapsed();
         let sum = if keyed.is_empty() {
             GradSum::new(st_pp.model.profile())
         } else {
@@ -569,9 +596,21 @@ impl ChainParams {
         };
 
         // M(B) = M_next(P), computed when P was validated.
+        let sum_at = start.elapsed();
         let mut st = self.child_state(block, st_p, lane, run);
         self.grow(&mut st, height);
+        let child_at = start.elapsed();
         self.advance(&mut st, &sum, height);
+        let end = start.elapsed();
+        if end.as_millis() >= 500 && st_p.model.profile().active_params() > 1_000_000 {
+            eprintln!(
+                "nb-chain: height {height} ms shape+ticket={} sum={} child={} advance={}",
+                ticket_at.as_millis(),
+                (sum_at - ticket_at).as_millis(),
+                (child_at - sum_at).as_millis(),
+                (end - child_at).as_millis()
+            );
+        }
         let want = self.commitment(height, &st_p.model_root, &st.next_root, &st.bind_next.root, &st_p.history.root());
         let witness = block.txs.first().and_then(|cb| cb.inputs.first()).map(|i| &i.witness[..]).unwrap_or(&[]);
         if !witness.starts_with(&want) {
@@ -702,9 +741,16 @@ impl ChainParams {
         let model = st_p.next.clone();
         let same = Arc::ptr_eq(&model, &st_p.model);
         let ledger = self.ledger.is_some();
+        let (model_root, weights_id) = if same {
+            (st_p.model_root, st_p.weights_id)
+        } else if ledger {
+            (st_p.model_root, model.weights_id())
+        } else {
+            st_p.cached_identity().unwrap_or_else(|| (model.model_root(), model.weights_id()))
+        };
         BlockState {
-            model_root: if same || ledger { st_p.model_root } else { model.model_root() },
-            weights_id: if same { st_p.weights_id } else { model.weights_id() },
+            model_root,
+            weights_id,
             next: model.clone(),
             stepped: model.clone(),
             model,
@@ -960,11 +1006,29 @@ impl ChainParams {
         let mut next_steps = st.steps;
         if sum.count() > 0 {
             let mut m = (*st.model).clone();
-            m.step_capped(sum, st.steps, 1, self.max_delta_bytes);
+            // Independent read-only consumers of the same fully checked gradient sum.
+            let profile = st.model.profile();
+            let bind = || {
+                let b = Arc::new(BoundSum::of_sum(profile, sum));
+                let r = BindRef::of(&b);
+                (b, r)
+            };
+            let mut step = || m.step_capped(sum, st.steps, 1, self.max_delta_bytes);
+            let (b, r) = std::thread::scope(|scope| {
+                if std::env::var_os("NB_LOW_RAM").as_deref() != Some(std::ffi::OsStr::new("1"))
+                    && (cfg!(test) || profile.active_params() > 1_000_000)
+                    && let Ok(t) = std::thread::Builder::new().name("nb-bound".into()).spawn_scoped(scope, bind)
+                {
+                    step();
+                    return t.join().expect("bound sum preparation");
+                }
+                step();
+                bind()
+            });
             next = Arc::new(m);
             next_steps += 1;
-            st.bsum_next = Arc::new(BoundSum::of_sum(st.model.profile(), sum));
-            st.bind_next = BindRef::of(&st.bsum_next);
+            st.bsum_next = b;
+            st.bind_next = r;
         }
         st.stepped = next.clone();
         if let Some(p) = st.pending
@@ -1152,3 +1216,27 @@ const LEDGER_RES_E_SPAN: i32 = 40;
 
 /// A sum of a list on an engine (`sum_on_best`): the sum and the outcomes, or `()` when the engine failed.
 type SumRun<'a> = dyn Fn(&dyn Evaluator) -> Result<(GradSum, Vec<Outcome>), ()> + 'a;
+
+#[cfg(test)]
+#[test]
+fn prepared_identity_follows_only_its_verified_parent() {
+    use crate::demo;
+    let mut chain = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
+    let mut held = vec![];
+    for _ in 0..3 {
+        let (block, more) = demo::mine(&chain, 0, vec![], chain.valid_shares(held), 600, 3);
+        chain.connect_block(&block).unwrap();
+        held = more;
+    }
+    let p = chain.tip_state();
+    let mut other = (*p).clone();
+    other.next = Arc::new((*p.next).clone());
+    let expected = (p.next.model_root(), p.next.weights_id());
+    p.prepare_next_identity();
+    assert_eq!(p.cached_identity(), Some(expected));
+    assert_eq!(other.cached_identity(), None);
+    let (block, _) = demo::mine(&chain, 0, vec![], chain.valid_shares(held), 600, 2);
+    chain.connect_block(&block).unwrap();
+    let tip = chain.tip_state();
+    assert_eq!((tip.model_root, tip.weights_id), expected);
+}
