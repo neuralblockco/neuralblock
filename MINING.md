@@ -180,6 +180,19 @@ backend). Check it with `docker run --rm --gpus all nvidia/cuda:12.9.1-base-ubun
 For the CPU miner: `--threads N` (mining threads), `--engine auto|avx512vnni|avx512|avx2|neon|scalar|reference`
 and `--engine-threads N`.
 
+### Optional early delivery from a full node
+
+On a node built with the prepared-frame cache and shared miner delivery from PR #27,
+set `NB_STAGE_VERIFIED_TIP=1` on the **node** to try sending verified data during
+the wait for a required share-list commitment. The option is off by default.
+Remove the variable or set it to `0` and restart the node to disable it.
+
+A miner holding the parent model can receive STOP followed by cached model and
+bound-sum updates. It must still wait for the normal job before mining. If the
+cache is busy or lacks the exact update, delivery follows the normal path.
+Check time from STOP to the first completed batch across multiple tip changes.
+Watch for slower job dispatch with slow receivers, since the node waits for writes.
+
 ## 9. Troubleshooting
 
 | Symptom | What to check |

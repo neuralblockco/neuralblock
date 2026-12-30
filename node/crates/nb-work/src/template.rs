@@ -626,6 +626,11 @@ impl Work {
         }
     }
 
+    /// Tip awaiting an off-lock commitment, without consuming the pending request.
+    pub fn wanted_tip(&self) -> Option<[u8; 32]> {
+        self.wanted.as_ref().map(|(tip, _)| *tip)
+    }
+
     /// The share list of a tip whose commitment a job wanted and did not have (once): the caller computes it without
     /// the node lock (`ChainParams::commitment_for`), keeps it with `put_commitment` and makes new jobs.
     pub fn take_wanted(&mut self) -> Option<([u8; 32], Vec<ShareRecord>)> {
