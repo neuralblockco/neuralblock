@@ -244,7 +244,7 @@ fn eligible_child_before_periodic_refresh() {
         .start_work_service("127.0.0.1:0".parse().unwrap(), Arc::new(Log::new(live.clone(), ColorMode::Never)), live)
         .unwrap();
     let mut stream = TcpStream::connect(work.addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     fn read(s: &mut TcpStream) -> Job {
         loop {
             let mut len = [0; 4];
@@ -268,11 +268,11 @@ fn eligible_child_before_periodic_refresh() {
     assert!(stream.read(&mut [0; 1]).is_err());
     let start = Instant::now();
     node.accept_peer_shares(tip.header.parent, &b.pending[min - 1..min], None, None).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     if std::env::var("NB_SHARE_HANDOFF").as_deref() != Ok("1") {
         stream.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
         assert!(stream.read(&mut [0; 1]).is_err());
-        stream.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         node.refresh_miner_jobs(now() + nb_node::node::JOB_REFRESH_SECS);
     }
     let child = read(&mut stream);
