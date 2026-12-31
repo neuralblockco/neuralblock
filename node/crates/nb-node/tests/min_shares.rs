@@ -230,3 +230,95 @@ fn simulation_rounds_of_every_length_never_leave_the_node_without_a_valid_job() 
     drop(node);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn eligible_child_before_periodic_refresh() {
+    use nb_node::style::{ColorMode, Live, Log};
+    use nb_work::frames::{Job, MSG_JOB};
+    use std::{io::Read, net::TcpStream, sync::Arc};
+    let (node, b, dir, blocks) = setup("eligible-child", 6);
+    let tip = blocks.last().unwrap();
+    let live = Live::new();
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node
+        .start_work_service("127.0.0.1:0".parse().unwrap(), Arc::new(Log::new(live.clone(), ColorMode::Never)), live)
+        .unwrap();
+    let mut stream = TcpStream::connect(work.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    fn read(s: &mut TcpStream) -> Job {
+        loop {
+            let mut len = [0; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut msg = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut msg).unwrap();
+            if std::env::var("NB_SHARE_HANDOFF").as_deref() == Ok("1") {
+                assert_ne!(msg[0], nb_work::MSG_STOP, "valid sibling interrupted during preparation");
+            }
+            if msg[0] == MSG_JOB {
+                return Job::decode(&msg[1..]).unwrap();
+            }
+        }
+    }
+    let initial = read(&mut stream);
+    assert_eq!(initial.target, [0; 32]);
+    let min = node.min_shares_next(now()).kmin;
+    assert_eq!(min, 20);
+    node.accept_peer_shares(tip.header.parent, &b.pending[..min - 1], None, None).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
+    assert!(stream.read(&mut [0; 1]).is_err());
+    let start = Instant::now();
+    node.accept_peer_shares(tip.header.parent, &b.pending[min - 1..min], None, None).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    if std::env::var("NB_SHARE_HANDOFF").as_deref() != Ok("1") {
+        stream.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
+        assert!(stream.read(&mut [0; 1]).is_err());
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        node.refresh_miner_jobs(now() + nb_node::node::JOB_REFRESH_SECS);
+    }
+    let child = read(&mut stream);
+    assert_eq!(child.parent, tip.id());
+    assert_ne!(child.target, [0; 32]);
+    assert!(node.job_summary(child.id).unwrap().2 >= min);
+    eprintln!("eligible to job {} ms", start.elapsed().as_millis());
+    stream.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
+    assert!(stream.read(&mut [0; 1]).is_err());
+    drop((stream, work, node));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn handoff_requires_a_live_share_job_and_exact_tip() {
+    let (_, mut b, dir, blocks) = setup("handoff-guards", 6);
+    let tip = blocks.last().unwrap();
+    let t = now();
+    let mempool = nb_work::Mempool::new();
+    let mut work = nb_work::Work::new();
+    work.inline_commit = Some(0);
+    let id = work.make_job(&b.state, &mempool, demo::MINER_LOCK, 0, t).unwrap();
+    let job = &work.job(id).unwrap().job;
+    assert_eq!(job.target, [0; 32]);
+    let expiry = job.expiry;
+    let reserve = nb_node::node::JOB_REFRESH_SECS;
+    work.add_records(&b.state.params, tip.header.parent, &b.pending[..19]);
+    assert!(!work.request_share_handoff(&b.state, t, reserve));
+    work.add_records(&b.state.params, tip.header.parent, &b.pending[19..20]);
+    assert!(!work.request_share_handoff(&b.state, expiry, reserve));
+    assert!(!work.request_share_handoff(&b.state, expiry - reserve, reserve));
+    let mut alt = Builder::with_on(net(), &blocks[..5]);
+    let (other, _) = demo::mine(&alt.state, 0, vec![], tip.shares.clone(), 700, 0);
+    alt.state.connect_block(&other).unwrap();
+    assert_ne!(alt.state.tip_id(), b.state.tip_id());
+    assert!(!work.request_share_handoff(&alt.state, t, reserve));
+    assert!(work.take_wanted().is_none());
+    assert!(work.request_share_handoff(&b.state, t, reserve));
+    let (on, records) = work.take_wanted().unwrap();
+    assert_eq!((on, records.len()), (tip.id(), 20));
+    assert!(!work.request_share_handoff(&b.state, t, reserve));
+    assert_eq!(work.job(id).unwrap().job.expiry, expiry);
+    assert_eq!(work.job(id).unwrap().job.target, [0; 32]);
+    b.next(600);
+    assert!(!work.request_share_handoff(&b.state, t, reserve));
+    work.forget(id);
+    assert!(!work.request_share_handoff(&alt.state, t, reserve));
+    let _ = fs::remove_dir_all(dir);
+}

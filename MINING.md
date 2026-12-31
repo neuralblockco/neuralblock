@@ -141,6 +141,14 @@ The pool's address and its rules (fee, payout threshold, payout interval) are on
 The node and the miner can share one GPU; the node's replay takes priority over mining time. With several GPUs, give
 the node one card and mine on the others.
 
+### Optional share-only handoff
+
+Set `NB_SHARE_HANDOFF=1` on the full node to check for enough eligible shares on each work refresh tick.
+While the node prepares the commitment, miners can continue their current share-only job. That job cannot
+produce a block. The node checks the tip and the minimum share count before issuing a block job.
+The regular 30-second refresh remains in effect, so a slow commitment can still cause a pause.
+Leave the variable unset to use periodic refresh alone. No miner changes are required.
+
 ## 7. Docker
 
 The repository's `compose.yaml` runs a miner on its own for a pool (no node), or a node with an attached miner.

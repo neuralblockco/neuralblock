@@ -176,6 +176,11 @@ impl MinerShare {
 pub struct Work {
     jobs: BTreeMap<u64, Template>,
     next_id: u64,
+    // Job and exact tip that produced the last share-only template.
+    sibling: Option<(u64, [u8; 32])>,
+    // At most one speculative commitment request for that template.
+    handoff_requested: Option<u64>,
+
     /// Extranonce bytes of the jobs to come.
     pub extranonce_size: u8,
     /// The valid share records, by the parent of their share header: the ones
@@ -292,6 +297,65 @@ impl Work {
         // `expiry` is the creation time plus 300 s
         let made = template.job.expiry.saturating_sub(300);
         (template.job.parent == *tip && now.saturating_sub(made) < max_age).then_some(*id)
+    }
+
+    /// A short round was serving shares only. The normal job builder still checks
+    /// the full list and prepares the commitment before issuing a child.
+    pub fn can_leave_share_only(&self, state: &ChainState, now: u64) -> bool {
+        let Some((_, last)) = self.jobs.last_key_value() else {
+            return false;
+        };
+        if last.job.target != [0; 32]
+            || last.job.share_target == [0; 32]
+            || last.job.height != state.height()
+            || last.job.parent != state.tip().header.parent
+        {
+            return false;
+        }
+        let min = min_shares_next(state, now).kmin;
+        if min == 0 {
+            return true;
+        }
+        let Some(held) = self.rounds.get(&last.job.parent) else {
+            return false;
+        };
+        held.len() >= min && state.listable_shares(held.iter().copied()).len() >= min
+    }
+
+    /// Queue only the commitment. A worker will recheck the tip and push the
+    /// completed child through make_job. Never extend a job or change its target.
+    pub fn request_share_handoff(&mut self, state: &ChainState, now: u64, reserve: u64) -> bool {
+        let Some((&id, last)) = self.jobs.last_key_value() else { return false };
+        let tip = state.tip_id();
+        if self.sibling != Some((id, tip))
+            || self.handoff_requested == Some(id)
+            || self.wanted.is_some()
+            || last.job.expiry <= now.saturating_add(reserve)
+            || last.job.target != [0; 32]
+            || last.job.share_target == [0; 32]
+            || last.job.height != state.height()
+            || last.job.parent != state.tip().header.parent
+        {
+            return false;
+        }
+        let min = min_shares_next(state, now).kmin;
+        if min == 0 {
+            return false;
+        }
+        let Some(held) = self.rounds.get(&last.job.parent) else { return false };
+        if held.len() < min {
+            return false;
+        }
+        let shares = state.listable_shares(held.iter().copied());
+        if shares.len() < min
+            || shares.len() <= self.inline_commit.unwrap_or(INLINE_COMMIT_SHARES)
+            || self.covered_commitment(&tip, &shares, min).is_some()
+        {
+            return false;
+        }
+        self.handoff_requested = Some(id);
+        self.wanted = Some((tip, shares));
+        true
     }
 
     /// Drops job `id`; its share round is kept.
@@ -580,6 +644,7 @@ impl Work {
             dataset_id: dataset.id(),
             bind_root: st_pp.bind.root,
         };
+        self.sibling = Some((id, state.tip_id()));
         self.jobs.insert(id, Template { job, txs: vec![zeros], shares: p.shares.clone(), on: st_pp });
         Ok(id)
     }

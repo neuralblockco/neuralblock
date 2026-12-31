@@ -1759,6 +1759,44 @@ impl Node {
         let due = self.job_push.lock().expect("job push").saturating_add(JOB_REFRESH_SECS) <= now;
         if due {
             self.push_job_to_miners();
+            return;
+        }
+        if self.miners.is_empty()
+            || std::env::var("NB_SHARE_HANDOFF").as_deref() != Ok("1")
+            || self.is_ledger()
+            || self.miner_lock().is_none()
+        {
+            return;
+        }
+        // Reuse the normal refresh tick. A worker in flight owns the next push.
+        // Keep enforcing sync holds while miners finish their share-only jobs.
+        if self.committing.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            self.behind_logged(now);
+            return;
+        }
+        let tip = {
+            let inner = self.lock_inner();
+            if !inner.work.can_leave_share_only(&inner.state, now) {
+                return;
+            }
+            inner.state.tip_id()
+        };
+        if self.behind_logged(now).is_some() || !self.job_fresh(&tip) {
+            return;
+        }
+        let queued = {
+            let mut inner = self.lock_inner();
+            let NodeInner { state, work, .. } = &mut *inner;
+            if state.tip_id() != tip {
+                return;
+            }
+            work.request_share_handoff(state, now, JOB_REFRESH_SECS)
+        };
+        // Keep the regular refresh deadline even if the commitment stalls.
+        if queued {
+            self.compute_wanted_commitment();
+        } else {
+            self.push_job_to_miners();
         }
     }
 
