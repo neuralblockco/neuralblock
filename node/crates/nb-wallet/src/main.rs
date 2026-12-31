@@ -30,13 +30,14 @@ fn usage() -> String {
     "usage: nb-wallet [--testnet | --regtest] [--wallet FILE] [--rpc URL] [--rpc-cookie FILE] COMMAND\n\
      \n\
      commands:\n\
-       new [--passphrase]  create a wallet from a new 24-word recovery phrase (shown once), encrypted with a\n\
+       new [--passphrase] [--phrase-file FILE]  create a wallet from a new 24-word recovery phrase (shown once), encrypted with a\n\
                            password; --passphrase adds a passphrase to the phrase\n\
        restore [--passphrase]  rebuild a wallet from its 24 words (20 receive and 20 change keys)\n\
-       import SECRET       add a key (mldsa65:<64 hex>, or the 64 hex alone) to the wallet\n\
+       import [--stdin]    read a private key from a hidden prompt or a private pipe\n\
        new-address         derive the next receive address of a phrase wallet\n\
        upgrade             rewrite an older wallet file (key lines, nb-wallet-encrypted, web or treasury vault)\n\
-                           as .neuwallet v1, keeping a backup copy of the old file\n\
+                           as .neuwallet v1, keeping an encrypted backup\n\
+       change-password     re-encrypt an existing v1 wallet with a new password\n\
        encrypt             write a plain key-line file as an encrypted .neuwallet file\n\
        list                print the addresses\n\
        address             print the first address\n\
@@ -44,7 +45,7 @@ fn usage() -> String {
        lock-of ADDRESS     print the lock data of a neu1q address, for nb-node --miner-lock\n\
        public-key          print the ML-DSA-65 public key of the first key (hex), for a multisig\n\
        balance             scan the node and print the balance\n\
-       send ADDRESS AMOUNT send coins to a neu1q or neu1p address; more ADDRESS AMOUNT pairs pay\n\
+       send [--yes] ADDRESS AMOUNT send coins to a neu1q or neu1p address; more ADDRESS AMOUNT pairs pay\n\
                            several addresses with one transaction\n\
      \n\
      post-quantum multisig (m of up to 100 keys, m <= 16; address neu1p):\n\
@@ -53,8 +54,8 @@ fn usage() -> String {
        multisig-address DESCRIPTOR                      print the address of a descriptor\n\
        multisig-balance DESCRIPTOR                      the balance of the multisig\n\
        multisig-pay DESCRIPTOR ADDRESS AMOUNT... [--out FILE]   an unsigned spend (default pending.neupay)\n\
-       multisig-sign PENDING                            add this wallet's signatures (shows the outputs)\n\
-       multisig-send PENDING                            submit once every input has M signatures\n\
+       multisig-sign [--yes] PENDING                            add this wallet's signatures (shows the outputs)\n\
+       multisig-send [--yes] PENDING                            submit once every input has M signatures\n\
        ask QUESTION        the chain's model answers (options --lane L, --max-tokens N)\n\
        model               the size, training and level of the chain's model\n\
      \n\
@@ -86,10 +87,10 @@ fn open(path: &Path) -> Result<Wallet, String> {
     if !Wallet::is_encrypted(path).map_err(|e| e.to_string())? {
         return Wallet::load(path).map_err(|e| e.to_string());
     }
-    let password = match std::env::var(PASSWORD_ENV) {
+    let password = Zeroizing::new(match std::env::var(PASSWORD_ENV) {
         Ok(p) => p,
         Err(_) => rpassword::prompt_password("wallet password: ").map_err(|e| format!("password: {e}"))?,
-    };
+    });
     Wallet::load_with_password(path, &password).map_err(|e| e.to_string())
 }
 
@@ -128,18 +129,38 @@ fn passphrase(flag: bool) -> Result<Zeroizing<String>, String> {
     new_secret("NB_WALLET_PASSPHRASE", "passphrase", false)
 }
 
-/// Whether a person is at the terminal (no password from the environment, standard input a terminal).
-fn interactive() -> bool {
-    std::io::stdin().is_terminal() && std::env::var_os(PASSWORD_ENV).is_none()
-}
-
-/// Shows the new phrase once and, at a terminal, asks for three of its words back before anything is written.
-fn show_phrase(phrase: &str) -> Result<(), String> {
-    let words: Vec<&str> = phrase.split(' ').collect();
-    if !interactive() {
-        println!("recovery phrase {phrase}");
-        return Ok(());
+/// Automated creation never writes recovery material to stdout. Refuse to
+/// overwrite a file and require a platform with owner-only creation modes.
+fn show_phrase(phrase: &str, destination: Option<&Path>, network: Network) -> Result<(), String> {
+    if let Some(path) = destination {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("phrase file: {e}"))?;
+            writeln!(file, "{phrase}").and_then(|_| file.sync_all()).map_err(|e| format!("phrase file: {e}"))?;
+            eprintln!("Plaintext recovery file created. Move it to secure offline storage.");
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err("use an interactive terminal for wallet creation on this platform".into());
+        }
     }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || std::env::var_os(PASSWORD_ENV).is_some() {
+        if network == Network::Regtest {
+            eprintln!("Disposable regtest wallet created without exporting recovery words.");
+            return Ok(());
+        }
+        return Err("use a private terminal without NB_WALLET_PASSWORD or specify --phrase-file FILE on Unix".into());
+    }
+    let words: Vec<&str> = phrase.split(' ').collect();
     println!("Your recovery phrase. Write the 24 words down, in order, and keep them offline:");
     for (i, row) in words.chunks(4).enumerate() {
         let cells: Vec<String> = row.iter().enumerate().map(|(k, w)| format!("{:>2}. {w:<9}", 4 * i + k + 1)).collect();
@@ -240,6 +261,32 @@ fn client_of(url: &str, cookie: Option<&std::path::Path>) -> Result<nb_wallet::R
     Ok(client)
 }
 
+fn confirmation_args(args: &[String]) -> (bool, &[String]) {
+    match args {
+        [flag, rest @ ..] if flag == "--yes" => (true, rest),
+        _ => (false, args),
+    }
+}
+
+fn confirm(action: &str, approved: bool) -> Result<(), String> {
+    if approved {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "confirmation requires a terminal; explicitly pass --yes after the command for unattended use".into()
+        );
+    }
+    print!("Type {action} to confirm or press Enter to cancel: ");
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    std::io::stdin().read_line(&mut reply).map_err(|e| e.to_string())?;
+    if reply.trim() != action {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut wallet_path: Option<PathBuf> = None;
     let mut rpc_url: Option<String> = None;
@@ -284,8 +331,21 @@ fn run(args: &[String]) -> Result<(), String> {
         "new" | "restore" => {
             let restore = command == "restore";
             let options = &args[(i + 1).min(args.len())..];
-            if let Some(other) = options.iter().find(|a| *a != "--passphrase") {
-                return Err(format!("unknown option {other}"));
+            let mut with_passphrase = false;
+            let mut destination = None;
+            let mut flags = options.iter();
+            while let Some(option) = flags.next() {
+                match option.as_str() {
+                    "--passphrase" if !with_passphrase => with_passphrase = true,
+                    "--phrase-file" if !restore && destination.is_none() => {
+                        let file = Path::new(flags.next().ok_or("--phrase-file requires a new file")?);
+                        if file == wallet_path {
+                            return Err("use separate wallet and phrase paths".into());
+                        }
+                        destination = Some(file);
+                    }
+                    _ => return Err("invalid or duplicate wallet creation option".into()),
+                }
             }
             if std::fs::metadata(&wallet_path).map(|m| m.len()).unwrap_or(0) > 0 {
                 return Err(format!("{} already exists", wallet_path.display()));
@@ -302,10 +362,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 OsRng.fill_bytes(&mut entropy[..]);
                 nb_keystore::phrase_from_entropy(&entropy)
             };
-            let passphrase = passphrase(!options.is_empty())?;
+            let passphrase = passphrase(with_passphrase)?;
             let password = new_password()?;
             if !restore {
-                show_phrase(&phrase)?;
+                show_phrase(&phrase, destination, network)?;
             }
             let wallet = Wallet::create_from_phrase(&wallet_path, &phrase, &passphrase, &password, restore)
                 .map_err(|e| e.to_string())?;
@@ -315,6 +375,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 let data = wallet.data();
                 println!("keys    {} receive and {} change keys derived", data.next_receive, data.next_change);
             }
+            Ok(())
+        }
+        "change-password" => {
+            if args.len() != i + 1 {
+                return Err("change-password takes no arguments".into());
+            }
+            if Wallet::format_of(&wallet_path).map_err(|e| e.to_string())? != Format::V1 {
+                return Err("upgrade the wallet to v1 first".into());
+            }
+            let mut wallet = open(&wallet_path)?;
+            let next = new_secret("NB_WALLET_NEW_PASSWORD", "wallet password", false)?;
+            wallet.encrypt(&next).map_err(|e| e.to_string())?;
+            println!("Password changed. Update any saved password separately. Existing backups are unchanged.");
             Ok(())
         }
         "encrypt" | "upgrade" => {
@@ -345,12 +418,25 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "import" => {
-            let secret = args.get(i + 1).ok_or("import needs a key: mldsa65:<64 hex>")?;
-            let line = Zeroizing::new(if secret.starts_with(nb_wallet::wallet::KEY_PREFIX) {
-                secret.clone()
-            } else {
-                format!("{}{secret}", nb_wallet::wallet::KEY_PREFIX)
-            });
+            let secret = match &args[i + 1..] {
+                [] => Zeroizing::new(rpassword::prompt_password("private key: ").map_err(|e| e.to_string())?),
+                [flag] if flag == "--stdin" && !std::io::stdin().is_terminal() => {
+                    let mut line = Zeroizing::new(String::new());
+                    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                    line
+                }
+                _ => {
+                    return Err(
+                        "import takes no secret arguments. Use the hidden prompt or --stdin with a private pipe".into(),
+                    );
+                }
+            };
+            let raw = secret.trim();
+            let line = Zeroizing::new(format!(
+                "{}{}",
+                nb_wallet::wallet::KEY_PREFIX,
+                raw.strip_prefix(nb_wallet::wallet::KEY_PREFIX).unwrap_or(raw)
+            ));
             let key = WalletKey::from_text(&line).map_err(|e| e.to_string())?;
             let address = key.address.clone();
             let mut wallet = if wallet_path.exists() {
@@ -508,7 +594,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "send" => {
             // one or several pairs: ADDRESS AMOUNT [ADDRESS AMOUNT ...], all paid by one transaction
-            let pairs = &args[(i + 1).min(args.len())..];
+            let (approved, pairs) = confirmation_args(&args[i + 1..]);
             if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
                 return Err("send needs an address and an amount for each recipient".into());
             }
@@ -531,11 +617,19 @@ fn run(args: &[String]) -> Result<(), String> {
             let chain_id = decode_hex32(&chain_id_text).ok_or("bad genesis hash")?;
             let (tx, selection) =
                 pay(&wallet, &scan.mature(), &payments, &chain_id, change).map_err(|e| e.to_string())?;
-            let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
-            println!("outputs  {}", payments.len());
-            println!("inputs   {}", selection.inputs.len());
-            println!("change   {} NEU", format_amount(selection.change));
+            println!("network  {}", network.name());
+            for (lock, amount) in &payments {
+                println!(
+                    "pays     {} NEU to {}",
+                    format_amount(*amount),
+                    nb_wallet::address::encode_address(network.prefix(), *lock)
+                );
+            }
+            println!("total    {} NEU before fees", format_amount(selection.target));
+            println!("change   {} NEU to {}", format_amount(selection.change), wallet.keys[0].address);
             println!("fee      {} NEU", format_amount(selection.fee));
+            confirm("SEND", approved)?;
+            let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
             println!("txid     {txid}");
             Ok(())
         }
@@ -655,7 +749,10 @@ fn multisig(
             Ok(())
         }
         "multisig-sign" => {
-            let path = rest.first().ok_or("multisig-sign needs the pending file")?;
+            let (approved, rest) = confirmation_args(rest);
+            let [path] = rest else {
+                return Err("multisig-sign needs one pending file".into());
+            };
             let mut pending = Pending::parse(&read(path)?)?;
             // The spend must be for the node's chain and spend only this multisig's outputs before anything is shown
             // or signed.
@@ -677,6 +774,7 @@ fn multisig(
             let fee = pending.fee().ok_or("the outputs are larger than the inputs")?;
             println!("fee       {} NEU", format_amount(fee));
             let wallet = open(wallet_path)?;
+            confirm("SIGN", approved)?;
             let added = pending.sign(&wallet, &chain_id).map_err(|e| e.to_string())?;
             if added == 0 {
                 return Err("this wallet holds none of the multisig's keys (or has signed already)".into());
@@ -686,9 +784,21 @@ fn multisig(
             Ok(())
         }
         "multisig-send" => {
-            let path = rest.first().ok_or("multisig-send needs the pending file")?;
-            let tx = Pending::parse(&read(path)?)?.finish().map_err(|e| e.to_string())?;
+            let (approved, rest) = confirmation_args(rest);
+            let [path] = rest else {
+                return Err("multisig-send needs one pending file".into());
+            };
+            let pending = Pending::parse(&read(path)?)?;
             let client = client_of(rpc_url, cookie)?;
+            let chain_id = decode_hex32(&client.block_hash(0)?).ok_or("bad genesis hash")?;
+            pending.check(&chain_id).map_err(|e| e.to_string())?;
+            let tx = pending.finish().map_err(|e| e.to_string())?;
+            println!("network  {}", Network::current().name());
+            for (address, amount) in pending.summary() {
+                println!("pays      {} NEU to {address}", format_amount(amount));
+            }
+            println!("fee       {} NEU", format_amount(pending.fee().ok_or("invalid fee")?));
+            confirm("SEND", approved)?;
             let txid = client.send_raw_transaction(&hex(&tx.encode()))?;
             println!("txid     {txid}");
             Ok(())

@@ -107,17 +107,19 @@ pub const KEY_PREFIX: &str = legacy::KEY_PREFIX;
 /// Writes `bytes` to `tmp` (mode 0600 on Unix), syncs it, renames it over `path` and syncs the directory.
 fn replace_file(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let mut suffix = [0u8; 16];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp = tmp.with_extension(format!("tmp-{}", hex(&suffix)));
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(tmp)?;
-    // A leftover temporary file keeps its mode on open: set it again.
-    #[cfg(unix)]
-    file.set_permissions(<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600))?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    file.sync_all()?;
+    let mut file = options.open(&tmp)?;
+    let result = std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all());
     drop(file);
-    fs::rename(tmp, path)?;
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -218,9 +220,9 @@ pub struct Wallet {
     password: Option<Zeroizing<String>>,
 }
 
-/// A copy of the old file next to it, before the first v1 write: `<file>.v0-backup` (or `.v0-backup.1`, … when that
+/// Back up encrypted files verbatim and plain keys as a verified encrypted v1 copy. `<file>.v0-backup` (or `.v0-backup.1`, … when that
 /// exists). Returns the copy's path.
-fn backup(path: &Path) -> Result<PathBuf, WalletError> {
+fn backup(path: &Path, sealed: Option<&[u8]>) -> Result<PathBuf, WalletError> {
     let mut name =
         path.file_name().ok_or_else(|| WalletError::Io(format!("{}: not a file path", path.display())))?.to_os_string();
     name.push(".v0-backup");
@@ -232,9 +234,16 @@ fn backup(path: &Path) -> Result<PathBuf, WalletError> {
         candidate = path.with_file_name(numbered);
         n += 1;
     }
-    let bytes = fs::read(path)?;
+    let original;
+    let bytes = match sealed {
+        Some(bytes) => bytes,
+        None => {
+            original = fs::read(path)?;
+            &original
+        }
+    };
     let tmp = candidate.with_extension("tmp-backup");
-    replace_file(&candidate, &tmp, &bytes)?;
+    replace_file(&candidate, &tmp, bytes)?;
     Ok(candidate)
 }
 
@@ -391,7 +400,7 @@ impl Wallet {
 
     /// Writes the wallet as an encrypted `.neuwallet` v1 file, atomically: a temporary file in the same directory
     /// (mode 0600 on Unix) is written and synced, renamed over the wallet file, and the directory is synced, so a crash
-    /// leaves the old file or the new one. A file of an older kind is first copied next to it (`.v0-backup`). Keys
+    /// leaves the old file or the new one. Legacy files get an encrypted backup (`.v0-backup`). Keys
     /// added to `keys` are recorded as imported keys; every other part of the wallet is written back unchanged.
     pub fn save(&mut self) -> Result<(), WalletError> {
         let password = self.password.clone().ok_or(WalletError::NeedsPassword)?;
@@ -400,10 +409,6 @@ impl Wallet {
             self.data.import(key.secret, "")?;
         }
         let path = PathBuf::from(&self.path);
-        if self.format != Format::V1 && path.exists() {
-            let copy = backup(&path)?;
-            eprintln!("nb-wallet: the {} file is kept as {}", self.format.name(), copy.display());
-        }
         let mut salt = [0u8; 16];
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut salt);
@@ -416,14 +421,21 @@ impl Wallet {
             nonce,
             KdfPolicy::Production,
         )?;
+        // Verify the entire payload, including metadata and imported keys, before replacement.
+        let checked = nb_keystore::open(&text, nb_keystore::nfkc(&password).as_bytes(), KdfPolicy::Production)?;
+        if checked.to_json()? != self.data.to_json()? {
+            return Err(WalletError::Io("wallet verification failed before replacement".into()));
+        }
+        if self.format != Format::V1 && path.exists() {
+            let sealed = (self.format == Format::KeyLines).then_some(text.as_bytes());
+            let copy = backup(&path, sealed)?;
+            eprintln!("nb-wallet: encrypted backup saved at {}", copy.display());
+        }
         let name = path.file_name().ok_or_else(|| WalletError::Io(format!("{}: not a file path", self.path)))?;
         let mut tmp_name = name.to_os_string();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
-        if let Err(e) = replace_file(&path, &tmp, text.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        replace_file(&path, &tmp, text.as_bytes())?;
         self.format = Format::V1;
         Ok(())
     }
@@ -512,8 +524,8 @@ fn block_hash(value: &nb_json::Value) -> Result<[u8; 32], WalletError> {
 /// calls are not atomic: a reorganisation during the scan can mix blocks of
 /// two chains, and the node may then refuse a payment built from the result.
 pub fn replay(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletError> {
-    let tip_value = client.call("getblockcount", vec![]).map_err(WalletError::Rpc)?;
-    let tip_height = tip_value.as_u64().ok_or_else(|| WalletError::Rpc("bad block count".into()))? as u32;
+    let before = crate::utxos::tip(client)?;
+    let tip_height = before.0;
     let mut utxos: BTreeMap<OutPoint, OwnedUtxo> = BTreeMap::new();
     // Blocks are applied in height order, so a spend removes the output an
     // earlier block (or an earlier transaction of the same block) created.
@@ -548,6 +560,9 @@ pub fn replay(client: &RpcClient, wallet: &Wallet) -> Result<Scan, WalletError> 
                 }
             }
         }
+    }
+    if crate::utxos::tip(client)? != before {
+        return Err(WalletError::Rpc("chain changed during replay; retry the scan".into()));
     }
     Ok(Scan { utxos: utxos.into_values().collect(), tip_height })
 }

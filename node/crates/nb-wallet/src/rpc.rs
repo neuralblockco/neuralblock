@@ -9,17 +9,23 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use nb_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RpcClient {
     url: String,
-    host: String,
+    host: SocketAddr,
     /// `Authorization` header value with cookie authentication (`nb-node --rpc-cookie`).
     auth: Option<String>,
+}
+
+impl std::fmt::Debug for RpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcClient").field("host", &self.host).finish_non_exhaustive()
+    }
 }
 
 impl RpcClient {
@@ -30,6 +36,14 @@ impl RpcClient {
         let host = url.strip_prefix("http://").unwrap_or(&url).trim_end_matches('/').to_string();
         if host.is_empty() || host.contains('/') {
             return Err("rpc url must be http://host:port".into());
+        }
+        // Connect to the same numeric address we checked. Pin localhost without DNS.
+        let host = host.strip_prefix("localhost:").map(|p| format!("127.0.0.1:{p}")).unwrap_or(host);
+        let host: SocketAddr = host
+            .parse()
+            .map_err(|_| "wallet RPC requires a loopback address and port; use an SSH tunnel for remote nodes")?;
+        if !host.ip().is_loopback() || host.port() == 0 {
+            return Err("wallet RPC requires loopback; forward the remote port over SSH".into());
         }
         Ok(RpcClient { url, host, auth: None })
     }
@@ -64,7 +78,7 @@ impl RpcClient {
         request.insert("method".to_string(), Value::String(method.into()));
         request.insert("params".to_string(), Value::Array(params));
         let body = Value::Object(request).to_string();
-        let mut stream = TcpStream::connect(&self.host).map_err(|e| format!("connect {}: {e}", self.host))?;
+        let mut stream = TcpStream::connect(self.host).map_err(|e| format!("connect {}: {e}", self.host))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let head = format!(
@@ -138,7 +152,12 @@ mod tests {
     #[test]
     fn url_parsing() {
         let c = RpcClient::new("http://127.0.0.1:8332").unwrap();
-        assert_eq!(c.host, "127.0.0.1:8332");
+        assert_eq!(c.host.to_string(), "127.0.0.1:8332");
+        assert_eq!(RpcClient::new("localhost:8332").unwrap().host, c.host);
+        assert!(RpcClient::new("[::1]:8332").is_ok());
+        for invalid in ["192.0.2.1:7352", "example.org:7352", "127.0.0.1:0", "0.0.0.0:7352"] {
+            assert!(RpcClient::new(invalid).is_err());
+        }
         assert!(RpcClient::new("http://127.0.0.1:8332/path").is_err());
     }
 
