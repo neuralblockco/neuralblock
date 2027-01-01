@@ -353,6 +353,13 @@ impl Node {
     /// (`NodeError::Store`).
     pub fn open(mut config: NodeConfig) -> Result<Node, NodeError> {
         if config.ledger {
+            // The weights live in a process-private disk scratch file, never in RAM. Create the directory if it does
+            // not yet exist (the daemon defaults it under the data folder when NB_LEDGER_CACHE_DIR is unset).
+            if let Some(dir) = std::env::var_os("NB_LEDGER_CACHE_DIR") {
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    NodeError::Io(format!("ledger cache dir {}: {e}", std::path::Path::new(&dir).display()))
+                })?;
+            }
             nb_pow::neuralhash::State::check_ledger_cache()
                 .map_err(|e| NodeError::Io(format!("ledger cache unavailable ({e}). Refusing RAM fallback.")))?;
         }

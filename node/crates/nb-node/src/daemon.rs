@@ -346,6 +346,13 @@ pub fn run(args: &[String]) -> i32 {
              the chain and use a wallet, run a ledger node (--ledger); to check on a GPU, use the CUDA build with --gpu 0",
         );
     }
+    // A ledger node keeps its weights in a process-private disk scratch file. Default the directory under the data
+    // folder when the operator has not set NB_LEDGER_CACHE_DIR; Node::open creates it. There is no RAM fallback.
+    if options.ledger && std::env::var_os("NB_LEDGER_CACHE_DIR").is_none() {
+        let dir = std::path::Path::new(&options.datadir).join("ledger-cache");
+        // SAFETY: single-threaded daemon startup, before Node::open and any worker thread; the sole writer of this var.
+        unsafe { std::env::set_var("NB_LEDGER_CACHE_DIR", &dir) };
+    }
     log.note("opening the stored chain: the blocks after the saved state are checked again, every block without one");
     let replay = std::time::Instant::now();
     let node = match Node::open(NodeConfig {
