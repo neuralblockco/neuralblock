@@ -19,7 +19,7 @@ cuda-emu = []
 blake3 = "1"
 memmap2 = "0.9"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [build-dependencies]

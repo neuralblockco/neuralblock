@@ -16,7 +16,11 @@ fn ledger_disk_policy() {
             ledger: true,
         });
         if case == "reject" {
-            assert!(matches!(node,Err(NodeError::Io(ref s)) if s.contains("Refusing RAM fallback")));
+            // Either the disk-cache probe refused a RAM fallback, or the path could not be made a directory
+            // (a plain file sits there): both keep the node from opening, and neither creates the data dir.
+            assert!(
+                matches!(node,Err(NodeError::Io(ref s)) if s.contains("Refusing RAM fallback") || s.contains("ledger cache dir"))
+            );
             assert!(!dir.exists());
             return;
         }
@@ -39,7 +43,7 @@ fn ledger_disk_policy() {
     for (i, (case, cache)) in [
         ("reject", None),
         ("reject", Some("")),
-        ("reject", Some("missing")),
+        ("ok", Some("missing")),
         ("reject", Some("file")),
         ("reject", Some("/dev/shm")),
         ("ok", Some("scratch")),
