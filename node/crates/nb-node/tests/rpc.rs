@@ -440,3 +440,120 @@ fn getmodel_reports_syncing_while_a_peer_is_ahead() {
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Exercise the exchange RPC lifecycle with an isolated regtest key and no
+// external network. Consensus replay is tested by ledger_resync.
+#[test]
+fn ledger_payment_pending_confirmed_then_restarted() {
+    payment_reorg(false);
+}
+
+#[test]
+fn ledger_payment_with_ticket_validation_and_disk_reopen() {
+    payment_reorg(true);
+}
+
+fn payment_reorg(check: bool) {
+    let sk = MlDsa65Key::from_seed([9u8; 32]);
+    let dir = temp_dir("ledger-payment");
+    let reopen = || {
+        Node::open(nb_node::NodeConfig {
+            network: common::test_network(),
+            data_dir: dir.clone(),
+            verify_pow: check,
+            ledger: true,
+        })
+        .unwrap()
+    };
+    let node = reopen();
+    let mut b = Builder::new();
+    b.state.verify_pow = check;
+    let first = b.next_with(600, Some(lock_of(&sk)), Vec::new());
+    node.accept_block(first.clone()).expect("block 1");
+    for block in b.blocks(COINBASE_MATURITY as usize + 1, 600) {
+        node.accept_block(block).expect("connect");
+    }
+    let rpc = node.start_rpc("127.0.0.1:0".parse().unwrap()).expect("rpc");
+
+    let op = OutPoint { txid: first.txs[0].txid(), index: 0 };
+    let spent = node.utxo(&op).expect("utxo").as_txout();
+    let mut tx = Transaction {
+        version: 1,
+        inputs: vec![TxIn { prev_txid: op.txid, prev_index: op.index, witness: Vec::new() }],
+        outputs: vec![TxOut { amount: spent.amount - 100_000_000, lock_type: LOCK_MLDSA65, lock_data: [0x55; 32] }],
+    };
+    let msg = tx.sighash(&node.chain_id(), 0, &spent);
+    tx.inputs[0].witness = sk.witness(&msg, [0u8; 32]);
+    let txid = tx.txid();
+    let sent = call(rpc.addr, "sendrawtransaction", vec![Value::String(hex(&tx.encode()))]);
+    assert_eq!(result(&sent).as_str().unwrap(), hex(&txid));
+    let pool_response = call(rpc.addr, "getrawmempool", vec![]);
+    let pool = result(&pool_response);
+    assert_eq!(pool.as_array().unwrap(), &[Value::String(hex(&txid))]);
+
+    let pending = call(rpc.addr, "gettransaction", vec![Value::String(hex(&txid))]);
+    assert_eq!(result(&pending).get("confirmations").unwrap().as_i64(), Some(0));
+    let mut alternative = Builder::on(&(1..=node.height()).map(|h| node.block_at(h).unwrap()).collect::<Vec<_>>());
+    alternative.state.verify_pow = check;
+    let payment = b.next_with(600, None, vec![tx.clone()]);
+    let hash = payment.id();
+    node.accept_block(payment).unwrap();
+    let height = node.height();
+    node.accept_block(b.next(600)).unwrap();
+    let check = |addr| {
+        let at = Value::Number(height as i64);
+        let canonical = call(addr, "getblockhash", vec![at.clone()]);
+        assert_eq!(result(&canonical).as_str(), Some(hex(&hash).as_str()));
+        let tx = call(addr, "gettransaction", vec![Value::String(hex(&txid)), at]);
+        let entry = result(&tx);
+        assert_eq!(entry.get("confirmations").unwrap().as_i64(), Some(2));
+        assert_eq!(
+            entry.get("outputs").unwrap().as_array().unwrap()[0].get("amount").unwrap().as_i64(),
+            Some((spent.amount - 100_000_000) as i64)
+        );
+    };
+    check(rpc.addr);
+    drop(rpc);
+    drop(node);
+    let restored = reopen();
+    let rpc = restored.start_rpc("127.0.0.1:0".parse().unwrap()).unwrap();
+    check(rpc.addr);
+    // A deposit once seen with two confirmations can be disconnected.
+    // Check the old height again after a heavier branch and a cold restart.
+    let replacement = alternative.next(601);
+    let other_hash = replacement.id();
+    restored.accept_block(replacement).unwrap();
+    for block in alternative.blocks(3, 600) {
+        restored.accept_block(block).unwrap();
+    }
+    assert_eq!(restored.tip_id(), alternative.state.tip_id());
+    let disconnected = |addr| {
+        let at = Value::Number(height as i64);
+        let canonical = call(addr, "getblockhash", vec![at.clone()]);
+        assert_eq!(result(&canonical).as_str(), Some(hex(&other_hash).as_str()));
+        let tx = call(addr, "gettransaction", vec![Value::String(hex(&txid)), at]);
+        assert_eq!(error_code(&tx), -5);
+    };
+    disconnected(rpc.addr);
+    drop(rpc);
+    drop(restored);
+    let restored = reopen();
+    let rpc = restored.start_rpc("127.0.0.1:0".parse().unwrap()).unwrap();
+    disconnected(rpc.addr);
+    let status = |addr| {
+        let reply = call(addr, "gettxchainstatus", vec![Value::String(hex(&txid)), Value::Bool(true)]);
+        result(&reply).clone()
+    };
+    assert_eq!(status(rpc.addr).get("confirmations").and_then(Value::as_i64), Some(0));
+    let again = alternative.next_with(600, None, vec![tx]);
+    let new_hash = again.id();
+    restored.accept_block(again).unwrap();
+    let receipt = status(rpc.addr);
+    assert_eq!(receipt.get("block").and_then(Value::as_str), Some(hex(&new_hash).as_str()));
+    assert_eq!(receipt.get("confirmations").and_then(Value::as_i64), Some(1));
+    assert!(receipt.get("proof").and_then(Value::as_object).is_some());
+    assert_ne!(new_hash, hash);
+    drop(rpc);
+    drop(restored);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -95,6 +95,10 @@ fn a_ledger_keeps_the_full_nodes_model_through_restarts_of_the_full_node_and_of_
     let l = ledger(&dir_l);
     let a = full(&dir_a);
     let ha = a.start_p2p("127.0.0.1:0".parse().unwrap()).expect("listen");
+    let mut request = a.tip_state().next_root.to_vec();
+    request.push(0);
+    request.extend_from_slice(&u16::MAX.to_le_bytes());
+    assert!(wait_for(|| a.serve_getwdelta(&request).is_some(), 15), "restarted full node lost the tip update");
     l.connect_peer(ha.addr).expect("connect");
     a.accept_block(x.next(600)).expect("full node");
     assert!(wait_for(|| caught_up(&l, &a), 300), "both restarted: {}", describe(&l, &a));

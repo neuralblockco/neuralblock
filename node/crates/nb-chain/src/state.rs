@@ -227,6 +227,9 @@ pub struct ChainState {
     /// Checkpoints at the last heights divisible by `checkpoint_every`, oldest first: the height, its state and its
     /// parent's state (the grandparent of the first replayed block).
     checkpoints: VecDeque<(u32, Arc<BlockState>, Arc<BlockState>)>,
+    /// Most recent installed ledger sync point. Its parent may still be assumed,
+    /// so keep this out of the normal serialized checkpoint set.
+    sync_anchor: Option<(u32, Arc<BlockState>, Arc<BlockState>)>,
     /// Where checkpoints older than the in-memory ones are written (local storage; `None`: not kept, so a fork point
     /// below the in-memory checkpoints is rebuilt from the genesis state).
     checkpoint_dir: Option<std::path::PathBuf>,
@@ -264,6 +267,7 @@ impl ChainState {
             works: vec![Work::ZERO],
             states: VecDeque::from([st.clone()]),
             checkpoints: VecDeque::from([(0, st.clone(), st)]),
+            sync_anchor: None,
             checkpoint_dir: None,
             utxos: coins::Coins::default(),
             unspent_total: 0,
@@ -365,6 +369,17 @@ impl ChainState {
         }
     }
 
+    fn replay_base(&self, height: u32) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
+        // Replaying from genesis through the sync point would only recreate an
+        // assumed placeholder. Prefer the installed weights on equal heights.
+        self.checkpoints
+            .iter()
+            .chain(self.sync_anchor.iter())
+            .filter(|(h, _, _)| *h <= height)
+            .max_by_key(|(h, _, _)| *h)
+            .cloned()
+    }
+
     /// As `states_at`, without running the replay: the kept states, or the checkpoint and the blocks a replay runs on
     /// (`StateReplay::run`). A node takes the plan under its lock and replays without it: on a ledger node a replay
     /// reads coded updates, which may come from the network.
@@ -375,7 +390,7 @@ impl ChainState {
         if let (Some(s), Some(p)) = (self.state_at(height), self.state_at(height.saturating_sub(1))) {
             return Ok(StatesAt::Kept(s, p));
         }
-        let found = self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height).cloned();
+        let found = self.replay_base(height);
         let Some((h0, p, pp)) = found else {
             // Only handles are retained for the unused starting pair.
             let st = self.tip_state();
@@ -521,6 +536,7 @@ impl ChainState {
         let model = Arc::new(weights);
         let mut st = (*tip).clone();
         st.weights_id = model.weights_id();
+        model.cool_weights();
         // M_next(tip): formed from the tip's coded update when it lists shares, else the same model (grown when an
         // event applies at the next height).
         st.next = if shape(&tip.next) != shape(&tip.model) {
@@ -537,6 +553,7 @@ impl ChainState {
         st.next_pending = !self.tip().shares.is_empty();
         st.assumed = false;
         let st = Arc::new(st);
+        self.sync_anchor = Some((height, st.clone(), parent));
         self.states.pop_back();
         self.states.push_back(st);
         Ok(())
@@ -763,6 +780,13 @@ impl ChainState {
 
     /// Appends the state of the new tip, keeps the tip and its parent, and records a checkpoint.
     fn push_state(&mut self, height: u32, st: Arc<BlockState>) {
+        if self
+            .sync_anchor
+            .as_ref()
+            .is_some_and(|(at, _, _)| height.saturating_sub(*at) > crate::params::MAX_DEEP_REORG + 1)
+        {
+            self.sync_anchor = None;
+        }
         if height.is_multiple_of(self.params.checkpoint_every) {
             let parent = self.tip_state_before_push();
             self.checkpoints.push_back((height, st.clone(), parent));
@@ -817,6 +841,9 @@ impl ChainState {
         self.blocks.pop().expect("height > 0");
         self.works.pop();
         self.states.pop_back();
+        if self.sync_anchor.as_ref().is_some_and(|(at, _, _)| *at >= height) {
+            self.sync_anchor = None;
+        }
         while self.checkpoints.back().is_some_and(|(h, _, _)| *h >= height) {
             self.checkpoints.pop_back();
         }
@@ -847,7 +874,7 @@ impl ChainState {
         if self.states.len() >= 2.min(height as usize + 1) {
             return Ok(());
         }
-        let found = self.checkpoints.iter().rev().find(|(h, _, _)| *h <= height).cloned();
+        let found = self.replay_base(height);
         let (h0, mut p, mut pp) = match found.or_else(|| self.checkpoint_from_disk(height)) {
             Some((h, s, sp)) => (h, s, sp),
             None => {

@@ -245,7 +245,15 @@ fn a_ledger_node_joins_at_a_sync_point() {
     let mut bad = good.clone();
     bad.set_res_e(bad.res_e() + 1);
     assert!(l.install_sync_weights(bad).is_err(), "weights that do not match tag 1 are refused");
+    let installed_root = good.weights_root();
     l.install_sync_weights(good).expect("installed");
+    l.connect_block(&blocks[14]).expect("first checked child");
+    let (anchor, _) = l.states_at(14).expect("resolve a sibling's parent");
+    assert!(!anchor.assumed);
+    assert_eq!(anchor.model.weights_root(), installed_root);
+    l.disconnect_tip().expect("disconnect back to the installed point");
+    assert!(!l.tip_state().assumed);
+    assert_eq!(l.tip_state().model.weights_root(), installed_root);
     for b in &blocks[14..] {
         l.connect_block(b).expect("checked fully after the sync point");
     }
@@ -254,4 +262,55 @@ fn a_ledger_node_joins_at_a_sync_point() {
     assert_eq!(a.model.weights_root(), f.model.weights_root());
     assert_eq!(a.history, f.history);
     assert!(mock.chunks.load(Ordering::Relaxed) > 0, "blocks after the sync point fetched chunks");
+}
+
+#[test]
+fn streamed_weights_are_exact_and_require_eof() {
+    use crate::ledger::{encode_weights, read_weights, weights_len};
+    let state = ledger_state(Arc::new(Mock::default()));
+    let tip = state.tip_state();
+    let model = &tip.model;
+    let bytes = encode_weights(model);
+    assert_eq!(weights_len(model.profile()), bytes.len());
+    for split in [1, 5, bytes.len() / 2, bytes.len() - 1] {
+        use std::io::Read;
+        let decoded = read_weights(model.profile(), bytes[..split].chain(&bytes[split..])).unwrap();
+        assert_eq!(decoded.weights_id(), model.weights_id());
+        assert_eq!(decoded.weights_root(), model.weights_root());
+        assert_eq!(encode_weights(&decoded), bytes);
+    }
+    assert!(read_weights(model.profile(), &bytes[..bytes.len() - 1]).is_none());
+    assert!(read_weights(model.profile(), [bytes, vec![0]].concat().as_slice()).is_none());
+}
+
+#[test]
+fn ledger_matches_full_through_stack_and_lane_split() {
+    let mock = Arc::new(Mock::default());
+    let mut full = demo::regtest_state(demo::regtest_params(T0));
+    let mut params = demo::regtest_params(T0);
+    params.ledger = Some(mock.clone());
+    let mut ledger = demo::regtest_state(params);
+    // This test isolates profile changes. Ticket replay is covered separately.
+    full.verify_pow = false;
+    ledger.verify_pow = false;
+    let mut pending = vec![];
+    let mut lane = 0;
+    for _ in 0..60 {
+        lane = (lane + 1) % full.tip_state().lanes() as u8;
+        let list = full.valid_shares(pending);
+        let (block, extra) = demo::mine(&full, lane, vec![], list, 600, 3);
+        full.connect_block(&block).unwrap();
+        record(&full, &mock);
+        ledger.connect_block(&block).unwrap();
+        let a = full.tip_state();
+        let b = ledger.tip_state();
+        assert_eq!(a.weights_id, b.weights_id, "height {}", full.height());
+        assert_eq!(a.model.weights_root(), b.model.weights_root());
+        assert_eq!(a.lanes(), b.lanes());
+        if a.lanes() > 1 {
+            return;
+        }
+        pending = extra;
+    }
+    panic!("expected a lane split");
 }
