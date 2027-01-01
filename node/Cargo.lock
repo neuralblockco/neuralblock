@@ -525,14 +525,14 @@ dependencies = [
 
 [[package]]
 name = "nb-block"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
 name = "nb-chain"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "fips204",
@@ -546,11 +546,11 @@ dependencies = [
 
 [[package]]
 name = "nb-codec"
-version = "1.1.3"
+version = "1.1.4"
 
 [[package]]
 name = "nb-cpuminer"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-block",
@@ -563,14 +563,14 @@ dependencies = [
 
 [[package]]
 name = "nb-difficulty"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "nb-block",
 ]
 
 [[package]]
 name = "nb-gpuminer"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "nb-chain",
  "nb-cpuminer",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "nb-infer"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-pow",
@@ -589,11 +589,11 @@ dependencies = [
 
 [[package]]
 name = "nb-json"
-version = "1.1.3"
+version = "1.1.4"
 
 [[package]]
 name = "nb-keystore"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "nb-node"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-block",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "nb-pow"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "cc",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "nb-seeder"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-chain",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "nb-store"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-chain",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "nb-tx"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "fips204",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "nb-wallet"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-chain",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "nb-wasm"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "nb-json",
  "nb-keystore",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "nb-work"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "blake3",
  "nb-block",
