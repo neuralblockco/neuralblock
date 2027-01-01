@@ -1,5 +1,6 @@
-//! Linux scratch backing for weights-only ledger states. No chain
-//! data is trusted from disk on restart. Each mapping owns one unnamed inode.
+//! Disk scratch backing for weights-only ledger states: O_TMPFILE on Linux, an
+//! immediately unlinked file on macOS, a delete-on-close file on Windows. No chain
+//! data is trusted from disk on restart; each mapping owns one process-private file.
 use super::{NhState, Profile, RES_E_MIN, State, zeroed_box};
 use std::{io, path::Path, sync::Arc};
 
@@ -54,9 +55,55 @@ fn create(dir: &Path, size: usize) -> io::Result<memmap2::MmapMut> {
     unsafe { memmap2::MmapMut::map_mut(&file) }
 }
 
+// A unique path in the cache directory for an otherwise private scratch file on
+// platforms without O_TMPFILE. Opened CREATE_NEW, then made private at once:
+// unlinked on macOS, delete-on-close on Windows.
 #[cfg(not(target_os = "linux"))]
-fn create(_: &Path, _: usize) -> io::Result<memmap2::MmapMut> {
-    Err(io::ErrorKind::Unsupported.into())
+fn unique_path(dir: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(".nb-ledger-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)))
+}
+
+#[cfg(target_os = "macos")]
+fn create(dir: &Path, size: usize) -> io::Result<memmap2::MmapMut> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let path = unique_path(dir);
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    // Unlink at once: the inode lives only as long as this descriptor, so nothing is trusted from disk on restart.
+    std::fs::remove_file(&path)?;
+    let len = libc::off_t::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // Reserve the space (contiguous if possible) so a write through the mapping cannot fault on a nearly full disk.
+    let store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: len,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: a valid descriptor and an initialized fstore_t. A failure is not fatal; set_len still extends the file.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &store) };
+    file.set_len(size as u64)?;
+    // SAFETY: a private regular file, the sole descriptor, length set. Moving State never moves the mapped bytes.
+    unsafe { memmap2::MmapMut::map_mut(&file) }
+}
+
+#[cfg(windows)]
+fn create(dir: &Path, size: usize) -> io::Result<memmap2::MmapMut> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let path = unique_path(dir);
+    // DELETE_ON_CLOSE keeps the file private to this process and removes it on exit, so nothing is trusted on restart.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)?;
+    file.set_len(size as u64)?;
+    // SAFETY: the sole handle to a live file of the set length. Moving State never moves the mapped bytes.
+    unsafe { memmap2::MmapMut::map_mut(&file) }
 }
 
 pub(super) fn allocate(profile: Arc<Profile>, dir: &Path) -> io::Result<State> {
@@ -91,12 +138,11 @@ impl State {
     /// Release resident pages only after the completed state has been read
     /// and checked. This hint does not alter data or affect other processes.
     pub fn cool_weights(&self) {
-        #[cfg(target_os = "linux")]
         if let Some(map) = &self.backing {
-            // SAFETY: MAP_SHARED on an unnamed regular file. With no private
-            // pages to discard, a refault reads the identical bytes.
             map.flush().unwrap_or_else(|e| fatal("flush", e));
-            // SAFETY: shared file-backed pages have been flushed, with no private writes.
+            // SAFETY: MAP_SHARED on a private regular file. The pages are flushed with no private writes,
+            // so dropping them is free and a later refault reads the identical bytes. (madvise is unix-only.)
+            #[cfg(unix)]
             let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
         }
     }
