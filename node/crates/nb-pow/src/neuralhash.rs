@@ -622,6 +622,7 @@ pub fn res_e_next(res_e_old: i32, hmax: i64, res_e_min: i32) -> i32 {
 pub struct State {
     profile: Arc<Profile>,
     raw: Box<NhState>,
+    backing: Option<memmap2::MmapMut>,
 }
 
 // SAFETY: the state owns its arrays; `&State` is only read (attempts), `&mut State` is needed to write (step).
@@ -631,6 +632,9 @@ unsafe impl Sync for State {}
 
 impl Drop for State {
     fn drop(&mut self) {
+        if self.backing.is_some() {
+            return;
+        } // the mapping owns the arrays
         // SAFETY: `raw` was allocated by `nh_state_alloc` and is freed once.
         unsafe { nh_state_free(&mut *self.raw) };
     }
@@ -655,20 +659,30 @@ impl State {
         let mut raw: Box<NhState> = zeroed_box();
         // SAFETY: `profile.raw` is a parsed profile kept alive by the `Arc` stored next to `raw`.
         unsafe { nh_state_alloc(&mut *raw, &*profile.raw) };
-        State { profile, raw }
+        State { profile, raw, backing: None }
     }
 
     fn alloc_weights(profile: Arc<Profile>) -> State {
+        if let Some(dir) = std::env::var_os("NB_LEDGER_CACHE_DIR") {
+            return ledger_cache::allocate(profile, Path::new(&dir))
+                .unwrap_or_else(|e| ledger_cache::fatal("allocate", e));
+        }
         let mut raw: Box<NhState> = zeroed_box();
         // SAFETY: as in `alloc`; the C function leaves every M32 pointer null.
         unsafe { nh_state_alloc_weights(&mut *raw, &*profile.raw) };
-        State { profile, raw }
+        State { profile, raw, backing: None }
     }
 
     /// Whether this is a weights-only state (a ledger node, the node rules): no M32, so no model step and no
     /// `model_root`; attempts, [`State::apply_update`], growth and `weights_root` work.
     pub fn is_weights_only(&self) -> bool {
         self.profile.tensors.first().is_some_and(|_| self.raw.m[0].is_null())
+    }
+
+    /// Whether the state lacks a resident weight buffer. Disk-backed weights
+    /// have a valid mapping and can be checked like ordinary RAM weights.
+    pub fn is_digest(&self) -> bool {
+        self.profile.tensors.first().is_some_and(|_| self.raw.w[0].is_null())
     }
 
     /// A weights-only copy of this state (W16, GEXP, `res_e`, `u_last`; M32 dropped).
@@ -712,8 +726,11 @@ impl State {
         (&*self.raw as *const NhState).cast()
     }
 
-    /// W16 of tensor `i`.
+    /// W16 of tensor `i` (empty on a model-free ledger node's digest placeholder, which holds no weights).
     pub fn weights(&self, i: usize) -> &[i16] {
+        if self.raw.w[i].is_null() {
+            return &[];
+        }
         let n = self.profile.tensors[i].len();
         // SAFETY: `w[i]` holds `n` elements allocated by `nh_state_alloc` and owned by `self`.
         unsafe { std::slice::from_raw_parts(self.raw.w[i], n) }
@@ -740,6 +757,9 @@ impl State {
 
     /// `u_last` of tensor `i` (1.01): the update in {-1, 0, +1} the last model step applied to each weight.
     pub fn u_last(&self, i: usize) -> &[i8] {
+        if self.raw.u[i].is_null() {
+            return &[];
+        }
         let n = self.profile.tensors[i].len();
         // SAFETY: `u[i]` holds `n` elements allocated by `nh_state_alloc` and owned by `self`.
         unsafe { std::slice::from_raw_parts(self.raw.u[i], n) }
@@ -777,8 +797,13 @@ impl State {
         h.update(b"nb-weights");
         for i in 0..self.profile.tensors.len() {
             h.update(&self.gexp(i).to_le_bytes());
-            let w: Vec<u8> = self.weights(i).iter().flat_map(|x| x.to_le_bytes()).collect();
-            h.update(&w);
+            let mut buf = [0u8; 8192];
+            for part in self.weights(i).chunks(buf.len() / 2) {
+                for (out, x) in buf.as_chunks_mut::<2>().0.iter_mut().zip(part) {
+                    out.copy_from_slice(&x.to_le_bytes());
+                }
+                h.update(&buf[..part.len() * 2]);
+            }
         }
         h.update(&self.res_e().to_le_bytes());
         *h.finalize().as_bytes()
@@ -1157,6 +1182,7 @@ impl GradSum {
 
 pub mod bind;
 pub mod eval;
+mod ledger_cache;
 pub mod roots;
 pub mod vectors;
 

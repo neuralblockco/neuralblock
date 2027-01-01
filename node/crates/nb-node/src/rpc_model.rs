@@ -412,6 +412,10 @@ fn evaluate_if_due(node: &Node) {
         return;
     }
     let st = node.tip_state();
+    // A model-free ledger node holds no resident model: it cannot measure the level.
+    if st.model.is_digest() {
+        return;
+    }
     let genesis = node.network().chain.genesis_state(&node.network().genesis.header);
     let dir = node.data_dir.clone();
     std::thread::spawn(move || {
@@ -495,6 +499,10 @@ pub(crate) fn askmodel(node: &Node, params: &[Value]) -> Result<Value, RpcError>
     let _leave = Leave;
     let _turn = acc.turn.lock().expect("turn lock");
     let st = node.tip_state();
+    // A model-free ledger node holds no resident model: inference is a full-node service.
+    if st.model.is_digest() {
+        return Err(RpcError::new(-32601, "askmodel is a full-node service; this ledger node holds no model"));
+    }
     // A ledger node below its sync point connects blocks without their model update: its model is an older one. It
     // says so instead of answering with that model (the wallet's answers came from a model hundreds of steps old).
     if st.assumed {

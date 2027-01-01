@@ -156,11 +156,17 @@ fn read_le32(dir: &Path, file: &str) -> u32 {
 /// Writes `bytes` to `dir/name` so that a crash leaves either the old file or the whole new one: a temporary file,
 /// fsync, rename over the name, then fsync of the directory (the node rules restarts).
 pub(crate) fn write_durable(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_parts(dir, name, std::iter::once(bytes))
+}
+
+fn write_parts<'a>(dir: &Path, name: &str, parts: impl Iterator<Item = &'a [u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = dir.join(format!("{name}.tmp"));
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
+        for bytes in parts {
+            f.write_all(bytes)?;
+        }
         f.sync_all()
     })();
     if let Err(e) = written {
@@ -187,10 +193,13 @@ pub(crate) fn replay_floor(dir: &Path) -> u32 {
 }
 
 /// The installed sync weights and their height, for a restart that replays the blocks before them.
-pub(crate) fn read_sync_weights(dir: &Path) -> Option<(u32, Vec<u8>)> {
-    let b = std::fs::read(dir.join(SYNCWEIGHTS_FILE)).ok()?;
-    let h = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
-    (h > 0 && h == read_syncpoint(dir)).then(|| (h, b[4..].to_vec()))
+pub(crate) fn read_sync_weights(dir: &Path) -> Option<(u32, std::fs::File)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(dir.join(SYNCWEIGHTS_FILE)).ok()?;
+    let mut header = [0; 4];
+    file.read_exact(&mut header).ok()?;
+    let h = u32::from_le_bytes(header);
+    (h > 0 && h == read_syncpoint(dir)).then_some((h, file))
 }
 
 /// Bitcoin Core's network group of an address: the /16 of an IPv4 address (an IPv4-mapped IPv6 address counts as
@@ -357,7 +366,7 @@ impl Node {
             };
             if c.as_deref().is_none_or(stale) {
                 let st = self.tip_state();
-                let bytes = nb_chain::ledger::encode_weights(&st.model.weights_only());
+                let bytes = nb_chain::ledger::encode_weights(&st.model);
                 let pieces: Vec<Vec<u8>> = bytes.chunks(SNAP_PIECE).map(<[u8]>::to_vec).collect();
                 let hashes = pieces.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
                 // The offer before the previous one leaves `prev` now: kept while a download still uses it.
@@ -605,7 +614,7 @@ impl Node {
         }
         // At the sync point the weights' exact size is known from the tip's shape: any other piece count is refused
         // before a byte is fetched.
-        let want = nb_chain::ledger::encode_weights(&tip.model.weights_only()).len().div_ceil(SNAP_PIECE);
+        let want = nb_chain::ledger::weights_len(tip.model.profile()).div_ceil(SNAP_PIECE);
         if t.pieces.len() != want {
             trace(&format!("drops sync point {}: {} pieces offered, {want} fit", t.height, t.pieces.len()));
             s.target = None;
@@ -717,7 +726,7 @@ impl Node {
                 return Ok(false);
             }
             trace(&format!("has every piece of sync point {}", t.height));
-            let bytes: Vec<u8> = t.pieces.iter().flat_map(|x| x.clone().expect("complete")).collect();
+            let bytes = std::mem::take(&mut t.pieces);
             s.target = None;
             bytes
         };
@@ -732,7 +741,9 @@ impl Node {
             return Ok(false);
         }
         let profile = self.tip_state().model.profile().clone();
-        let weights = nb_chain::ledger::decode_weights(&profile, &bytes).ok_or("the sync weights do not decode")?;
+        let pieces = || bytes.iter().map(|b| b.as_deref().expect("all pieces present"));
+        let stream = PieceReader { chunks: pieces(), current: &[] };
+        let weights = nb_chain::ledger::read_weights(&profile, stream).ok_or("the sync weights do not decode")?;
         let mut inner = self.lock_inner();
         if inner.state.height() != height {
             trace(&format!("cannot install at {height}: the tip is at {}", inner.state.height()));
@@ -744,14 +755,28 @@ impl Node {
             let at = self.synced_at.fetch_max(height, std::sync::atomic::Ordering::Relaxed).max(height);
             // A restart replays up to here without attempt checks and installs the same weights again. The weights
             // go to disk first and durably: `syncpoint.dat` must never name a height whose weights are not on disk.
-            let mut saved = height.to_le_bytes().to_vec();
-            saved.extend_from_slice(&bytes);
-            if write_durable(&self.data_dir, SYNCWEIGHTS_FILE, &saved).is_ok() {
+            let header = height.to_le_bytes();
+            if write_parts(&self.data_dir, SYNCWEIGHTS_FILE, std::iter::once(header.as_slice()).chain(pieces())).is_ok()
+            {
                 let _ = write_durable(&self.data_dir, SYNCPOINT_FILE, &at.to_le_bytes());
                 let _ = std::fs::remove_file(self.data_dir.join(SYNCTARGET_FILE));
             }
         }
         trace(&format!("installs the weights at {height}: {r:?}"));
         r
+    }
+}
+
+struct PieceReader<'a, I> {
+    chunks: I,
+    current: &'a [u8],
+}
+impl<'a, I: Iterator<Item = &'a [u8]>> std::io::Read for PieceReader<'a, I> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.current.is_empty() {
+            let Some(chunk) = self.chunks.next() else { return Ok(0) };
+            self.current = chunk;
+        }
+        self.current.read(buf)
     }
 }

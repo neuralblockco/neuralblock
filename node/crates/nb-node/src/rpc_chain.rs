@@ -138,7 +138,10 @@ pub(crate) fn gettransaction(node: &Node, params: &[Value]) -> Result<Value, Rpc
     let txid = parse_hex32(text).ok_or_else(|| RpcError::new(-8, "transaction id must be 64 hex characters"))?;
     let Some(height) = params.get(1) else {
         let tx = node
-            .mempool_tx(&txid)
+            .lock_inner()
+            .mempool
+            .tx(&txid)
+            .cloned()
             .ok_or_else(|| RpcError::new(-5, "transaction not in the mempool; give the height of its block"))?;
         let mut fields = tx_json(&tx);
         fields.push(("confirmations", Value::Number(0)));

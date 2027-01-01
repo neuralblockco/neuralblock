@@ -71,8 +71,23 @@ impl Node {
     /// until a peer asks for it or it leaves the mempool, so a node without a peer at that moment does not lose it.
     pub fn submit_tx(&self, tx: Transaction) -> Result<[u8; 32], NodeError> {
         let id = self.accept_tx(tx)?;
+        self.track_relay(&[id]);
+        Ok(id)
+    }
+
+    pub(crate) fn relay_recovered(&self, ids: Vec<[u8; 32]>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.track_relay(&ids);
+        for part in ids.chunks(MAX_INV) {
+            self.announce(InvKind::Tx, part, None);
+        }
+    }
+
+    fn track_relay(&self, ids: &[[u8; 32]]) {
         let mut unasked = self.unasked.lock().unwrap_or_else(|e| e.into_inner());
-        unasked.ids.insert(id);
+        unasked.ids.extend(ids.iter().copied());
         // One thread while the list is not empty; it ends with the node, of which it holds no part.
         if !unasked.resending {
             unasked.resending = true;
@@ -95,7 +110,6 @@ impl Node {
                 }
             });
         }
-        Ok(id)
     }
 
     /// Announces now the transactions handed to this node that no peer has asked for. Returns how many.

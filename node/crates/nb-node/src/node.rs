@@ -135,6 +135,8 @@ pub enum BlockOutcome {
 pub struct NodeInner {
     pub state: ChainState,
     pub mempool: Mempool,
+    pub(crate) payment_journal: crate::recovery::PaymentJournal,
+    pub(crate) forks: crate::forklog::Log,
     pub work: Work,
     pub store: BlockStore,
     /// Every known block, on the best chain or on a side branch.
@@ -350,6 +352,10 @@ impl Node {
     /// another genesis, a stored block does not connect, or a stored block has no parent in the store
     /// (`NodeError::Store`).
     pub fn open(mut config: NodeConfig) -> Result<Node, NodeError> {
+        if config.ledger {
+            nb_pow::neuralhash::State::check_ledger_cache()
+                .map_err(|e| NodeError::Io(format!("ledger cache unavailable ({e}). Refusing RAM fallback.")))?;
+        }
         // Two allocator arenas and a fixed mmap threshold, before the node's threads allocate (crate::mem).
         crate::mem::limit_arenas();
         // A resync left by a chain shown invalid below the reorg limit: start the chain again from genesis.
@@ -504,7 +510,9 @@ impl Node {
             best_index.insert(state.id_at(height), height);
         }
         let now = now();
-        let inner = NodeInner {
+        let mut inner = NodeInner {
+            payment_journal: Default::default(),
+            forks: Default::default(),
             state,
             mempool: Mempool::new(),
             work: {
@@ -529,7 +537,9 @@ impl Node {
         };
         let book = Arc::new(AddrBook::open(Some(config.data_dir.join("peers.txt"))));
         let miners = Arc::new(MinerSet::new());
-        Ok(Node {
+        let removed = crate::forklog::init(&mut inner, &config.data_dir, &chaintools::read_manual(&config.data_dir));
+        let recovered = crate::recovery::recover(&mut inner, &removed, None);
+        let node = Node {
             inner: Arc::new(Mutex::new(inner)),
             holder: Arc::default(),
             peers,
@@ -568,7 +578,9 @@ impl Node {
             held_back: Arc::default(),
             max_tip_age: Arc::new(catchup::MAX_TIP_AGE.into()),
             replayed: Arc::default(),
-        })
+        };
+        node.relay_recovered(recovered);
+        Ok(node)
     }
 
     /// Sets the ticket evaluations per 600 s window (`BUDGET_WINDOW`) that one peer session may cost the node.
@@ -933,7 +945,10 @@ impl Node {
                     None => {
                         *last = None; // the old result's states are freed before the new replay allocates
                         let (p, pp) = r.run(&self.network.chain).map_err(|_| NodeError::Orphan)?;
-                        *last = Some((block.header.parent, p.clone(), pp.clone()));
+                        // Installing sync weights changes the state without changing the block ID.
+                        if !p.assumed {
+                            *last = Some((block.header.parent, p.clone(), pp.clone()));
+                        }
                         (p, pp)
                     }
                 }
@@ -1054,6 +1069,7 @@ impl Node {
             inner.block_work.insert(id, cumulative);
             inner.best_index.insert(id, height);
             inner.mempool.remove_confirmed(&block.txs);
+            let recovered = crate::recovery::connected(&mut inner, &block, id);
             inner.last_block_at = now();
             let h = inner.state.height();
             let tip_state = inner.state.tip_state();
@@ -1063,6 +1079,7 @@ impl Node {
             // The verified tip is committed. Notify peers before preparing local jobs.
             self.announce(InvKind::Block, &[id], None);
             self.push_job_to_miners();
+            self.relay_recovered(recovered);
             trace_rss("jobs pushed after the block");
             crate::startup::save_state(self, h, false);
             return Ok(BlockOutcome::Connected { height: h });
@@ -1324,7 +1341,8 @@ impl Node {
             inner.side_models.remove(&b.id());
             inner.mempool.remove_confirmed(&b.txs);
         }
-        crate::resend::return_txs(&mut inner, &old_ids);
+        crate::forklog::record(&mut inner, &self.data_dir, fork_height, &old_ids);
+        let recovered = crate::recovery::recover(&mut inner, &old_ids, Some(fork_height));
         if let Some(old_tip) = old_ids.first() {
             inner.side_models.insert(*old_tip, old_tip_state);
         }
@@ -1362,6 +1380,7 @@ impl Node {
         // The verified tip is committed. Notify peers before preparing local jobs.
         self.announce(InvKind::Block, &[tip], None);
         self.push_job_to_miners();
+        self.relay_recovered(recovered);
         trace_rss("jobs pushed after the reorganisation");
         crate::startup::save_state(self, new_height, true);
         Ok(BlockOutcome::Reorged { height: new_height, disconnected, connected })

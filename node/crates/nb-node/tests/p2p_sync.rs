@@ -162,6 +162,8 @@ fn a_peer_that_reads_nothing_does_not_delay_the_relay_of_a_block() {
     silent.write_all(&encode_message(magic, "version", &version).unwrap()).unwrap();
     silent.write_all(&encode_message(magic, "verack", &[]).unwrap()).unwrap();
     let ask = encode_message(magic, "getheaders", &locator).unwrap();
+    // The listener handle stops accepting connections. Existing sessions own their sockets.
+    let shutdown = silent.try_clone().expect("clone silent peer socket");
     let flood = std::thread::spawn(move || while silent.write_all(&ask).is_ok() {});
     assert!(wait_for(|| a.peer_info().iter().any(|p| p.handshake), 15));
 
@@ -175,10 +177,12 @@ fn a_peer_that_reads_nothing_does_not_delay_the_relay_of_a_block() {
     a.accept_block(next.clone()).expect("block 41");
     assert!(sent.elapsed() < Duration::from_millis(500), "accepting the block waited {:?}", sent.elapsed());
     assert!(wait_for(|| b.tip_id() == next.id(), 2), "the block reached B after more than 2 s");
+    // Release a blocked writer only after both relay assertions have passed.
+    let _ = shutdown.shutdown(std::net::Shutdown::Both);
     drop(handle);
     drop(a);
     drop(b);
-    let _ = flood.join();
+    flood.join().expect("silent peer writer");
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }

@@ -29,6 +29,8 @@ jobs:
         run: cargo clippy --locked --keep-going --manifest-path node/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Node tests of the latest changes
         run: |
+          export NB_LEDGER_CACHE_DIR="$RUNNER_TEMP/nb-ledger-cache"
+          mkdir -p "$NB_LEDGER_CACHE_DIR"
           cargo test --locked --manifest-path node/Cargo.toml -p nb-node --test lone_sync
       - name: Node binaries (linux x86_64)
         run: |
@@ -66,7 +68,10 @@ jobs:
           python3 node/validators/asert_reference.py reference | cmp - node/vectors/asert_reference_runs.txt
           python3 node/validators/asert_reference.py s60 | cmp - node/vectors/asert_s60_h600.txt
       - name: Node tests
-        run: cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
+        run: |
+          export NB_LEDGER_CACHE_DIR="$RUNNER_TEMP/nb-ledger-cache"
+          mkdir -p "$NB_LEDGER_CACHE_DIR"
+          cargo test --locked --no-fail-fast --manifest-path node/Cargo.toml
       - name: Node self tests
         run: |
           for t in --selftest --neuralhash-selftest --chain-selftest --work-selftest; do

@@ -69,7 +69,7 @@ pub struct Start {
 
 /// A ledger node's installed sync weights (height, sync encoding): installed again when the replay reaches that
 /// height on a state connected below the sync point.
-type SyncInstall = Option<(u32, Vec<u8>)>;
+type SyncInstall = Option<(u32, std::fs::File)>;
 
 fn try_install(state: &mut ChainState, install: &SyncInstall) {
     let Some((h, bytes)) = install else { return };
@@ -78,7 +78,12 @@ fn try_install(state: &mut ChainState, install: &SyncInstall) {
         return;
     }
     let profile = tip.model.profile().clone();
-    if let Some(w) = nb_chain::ledger::decode_weights(&profile, bytes) {
+    use std::io::{Seek, SeekFrom};
+    let mut file = bytes;
+    if file.seek(SeekFrom::Start(4)).is_err() {
+        return;
+    }
+    if let Some(w) = nb_chain::ledger::read_weights(&profile, std::io::BufReader::new(file)) {
         let _ = state.install_sync_weights(w);
     }
 }

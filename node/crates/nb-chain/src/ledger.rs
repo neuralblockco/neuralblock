@@ -59,10 +59,15 @@ pub trait LedgerSource: Send + Sync {
     }
 }
 
+/// Byte length of a sync snapshot without allocating a copy of the model.
+pub fn weights_len(profile: &nb_pow::neuralhash::Profile) -> usize {
+    4 + profile.tensors().iter().map(|t| 4 + 3 * t.len()).sum::<usize>()
+}
+
 /// A weights-only model as the sync snapshot carries it (the node rules, `wsnap`): `LE32 res_e`, then per tensor
 /// `LE32 GEXP ‖ W16 (LE16 each) ‖ u_last (i8 each)`, in profile order.
 pub fn encode_weights(m: &State) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(weights_len(m.profile()));
     out.extend_from_slice(&m.res_e().to_le_bytes());
     for i in 0..m.profile().tensors().len() {
         out.extend_from_slice(&m.gexp(i).to_le_bytes());
@@ -76,22 +81,23 @@ pub fn encode_weights(m: &State) -> Vec<u8> {
 
 /// Reads `encode_weights`'s form for `profile`; `None` when the bytes do not fit it exactly.
 pub fn decode_weights(profile: &std::sync::Arc<nb_pow::neuralhash::Profile>, b: &[u8]) -> Option<State> {
-    let mut m = State::empty_weights(profile.clone());
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let s = b.get(at..at + n)?;
-        at += n;
-        Some(s)
-    };
-    m.set_res_e(i32::from_le_bytes(take(4)?.try_into().ok()?));
-    for (i, t) in profile.tensors().iter().enumerate() {
-        let g = i32::from_le_bytes(take(4)?.try_into().ok()?);
-        let w: Vec<i16> = take(2 * t.len())?.as_chunks::<2>().0.iter().map(|x| i16::from_le_bytes(*x)).collect();
-        m.set_tensor(i, &w, None, g).ok()?;
-        let u: Vec<i8> = take(t.len())?.iter().map(|&x| x as i8).collect();
-        m.set_u_last(i, &u).ok()?;
+    if b.len() != weights_len(profile) {
+        return None;
     }
-    (at == b.len()).then_some(m)
+    read_weights(profile, b)
+}
+
+/// Decode from files or ordered pieces with bounded temporary memory.
+pub fn read_weights(profile: &std::sync::Arc<nb_pow::neuralhash::Profile>, mut r: impl std::io::Read) -> Option<State> {
+    let mut m = State::empty_weights(profile.clone());
+    let mut word = [0; 4];
+    r.read_exact(&mut word).ok()?;
+    m.set_res_e(i32::from_le_bytes(word));
+    for (i, _) in profile.tensors().iter().enumerate() {
+        r.read_exact(&mut word).ok()?;
+        m.read_weight_tensor(i, i32::from_le_bytes(word), &mut r).ok()?;
+    }
+    (r.read(&mut [0u8; 1]).ok()? == 0).then_some(m)
 }
 
 /// The stream of lane `lane` for the step from `base` to `stepped` (before any growth transform).

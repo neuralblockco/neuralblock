@@ -212,6 +212,7 @@ impl ChainParams {
         let model_root = model.model_root();
         let weights_id = model.weights_id();
         let model = Arc::new(if self.ledger.is_some() { model.weights_only() } else { model });
+        model.cool_weights();
         let empty = Arc::new(BoundSum::empty());
         BlockState {
             next_root: model.weights_root(),
@@ -875,6 +876,16 @@ impl ChainParams {
             }
         }
         Self::with_leaf(&mut st, block, height, work);
+        // Release pages only after ticket replay, cloning and identity hashing.
+        if !assume {
+            st_p.model.cool_weights();
+            if !Arc::ptr_eq(&st.model, &st_p.model) {
+                st.model.cool_weights();
+            }
+            if !Arc::ptr_eq(&st.next, &st.model) {
+                st.next.cool_weights();
+            }
+        }
         Ok((st, capped))
     }
 
@@ -900,10 +911,22 @@ impl ChainParams {
             ProofError::Unavailable("the coded update served does not match the parent's tag 1")
         };
         let Some(u) = crate::ledger::decode_streams(&st_p.model, &streams) else { return Err(bad(src)) };
+        drop(streams);
         let mut m = (*st_p.model).clone();
         m.apply_update(&u, st_p.steps, st_p.model.res_e()).map_err(|_| bad(src))?;
+        drop(u);
         if !Arc::ptr_eq(&st_p.next, &st_p.stepped) {
             m = m.grow(st_p.next.profile().clone()).map_err(|_| bad(src))?;
+        }
+        if m.disk_backed() {
+            let mut digest = nb_pow::neuralhash::roots::WeightDigest::of(&m);
+            let lo = nb_pow::neuralhash::RES_E_MIN;
+            let hi = st_p.model.res_e().max(lo) + LEDGER_RES_E_SPAN;
+            if !digest.set_res_e_matching(&st_p.next_root, lo, hi) {
+                return Err(bad(src));
+            }
+            m.set_res_e(digest.res_e());
+            return Ok(Arc::new(m));
         }
         let roots = m.weights_tensor_roots();
         let lanes_v: Vec<Option<usize>> = m.profile().tensors().iter().map(|t| t.lane).collect();
@@ -922,6 +945,11 @@ impl ChainParams {
     /// with the bound-sum chunks fetched from its source (the node rules). `None` when a chunk could not be had. On a
     /// full node it is `ticket_confirmed`: evidence checks cut blocks and ban peers on it (hard rule 2).
     pub fn ticket_checked(&self, st: &BlockState, height: u32, lane: usize, key: &[u8; 32]) -> Option<[u8; 32]> {
+        // A model-free ledger node holds no resident model and does not replay attempts: it cannot check evidence of
+        // kinds 1-2, so it returns `None` and the caller relays the message instead.
+        if st.model.is_digest() {
+            return None;
+        }
         let Some(src) = &self.ledger else { return Some(self.ticket_confirmed(st, height, lane, key)) };
         let ds = self.dataset(st.stacked, st.lanes(), lane, height).clone();
         let level = self.verify_bind(height);

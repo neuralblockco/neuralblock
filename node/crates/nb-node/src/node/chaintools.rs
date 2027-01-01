@@ -204,6 +204,7 @@ impl Node {
             inner.store.disconnect(old)?;
             inner.best_index.remove(old);
         }
+        crate::forklog::record(&mut inner, &self.data_dir, h - 1, &removed);
         crate::resend::return_txs(&mut inner, &removed);
         if let Some(old_tip) = removed.first() {
             inner.side_models.insert(*old_tip, old_tip_state);

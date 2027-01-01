@@ -288,6 +288,33 @@ fn put_model<W: Write>(w: &mut HashWriter<W>, m: &State) -> std::io::Result<()> 
     w.put(&m.res_e().to_le_bytes())?;
     for i in 0..m.profile().tensors().len() {
         w.put(&m.gexp(i).to_le_bytes())?;
+        if m.disk_backed() {
+            // Keep the identical whole-tensor byte-plane order, including
+            // the unshuffled legacy format, with bounded scratch space.
+            let mut buf = [0u8; 8192];
+            for plane in 0..if w.v2 { 2 } else { 1 } {
+                for src in m.weights(i).chunks(buf.len() / 2) {
+                    if w.v2 {
+                        for (out, x) in buf.iter_mut().zip(src) {
+                            *out = x.to_le_bytes()[plane];
+                        }
+                        w.put(&buf[..src.len()])?;
+                    } else {
+                        for (out, x) in buf.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                            out.copy_from_slice(&x.to_le_bytes());
+                        }
+                        w.put(&buf[..2 * src.len()])?;
+                    }
+                }
+            }
+            for src in m.u_last(i).chunks(buf.len()) {
+                for (out, x) in buf.iter_mut().zip(src) {
+                    *out = *x as u8;
+                }
+                w.put(&buf[..src.len()])?;
+            }
+            continue;
+        }
         let wb: Vec<u8> = m.weights(i).iter().flat_map(|x| x.to_le_bytes()).collect();
         w.put_array(&wb, 2)?;
         if full {
@@ -318,6 +345,17 @@ fn get_model<R: Read>(r: &mut HashReader<R>, profile: &Arc<Profile>, weights_onl
     model.set_res_e(r.u32()? as i32);
     for (i, t) in profile.tensors().iter().enumerate() {
         let g = r.u32()? as i32;
+        if model.disk_backed() {
+            // The ledger consumes W16 and u_last. Stream past full-node
+            // momentum, still hashing all of its original bytes.
+            let mut fill = |buf: &mut [u8]| -> std::io::Result<()> {
+                r.inner.read_exact(buf)?;
+                r.hasher.update(buf);
+                Ok(())
+            };
+            model.read_snapshot_tensor(i, g, r.v2, full, &mut fill).map_err(|e| format!("snapshot: {e}"))?;
+            continue;
+        }
         let wb = r.array(2 * t.len(), 2)?;
         let w: Vec<i16> = wb.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         if full {
@@ -330,6 +368,7 @@ fn get_model<R: Read>(r: &mut HashReader<R>, profile: &Arc<Profile>, weights_onl
         let u: Vec<i8> = r.bytes(t.len())?.into_iter().map(|b| b as i8).collect();
         model.set_u_last(i, &u)?;
     }
+    model.cool_weights();
     Ok(model)
 }
 
@@ -696,6 +735,7 @@ impl ChainState {
             works,
             states: VecDeque::from([sp, st]),
             checkpoints,
+            sync_anchor: None,
             checkpoint_dir: None,
             utxos,
             unspent_total,

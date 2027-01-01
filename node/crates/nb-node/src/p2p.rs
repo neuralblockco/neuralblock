@@ -634,6 +634,22 @@ impl Node {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
+        // A fresh full node has no cached update for the recovered tip.
+        // Rebuild it off the listener thread so ledgers can check its child.
+        if !self.is_ledger() {
+            let (st, height) = {
+                let inner = self.lock_inner();
+                (inner.state.tip_state(), inner.state.height())
+            };
+            if height > 0
+                && !st.next_pending
+                && !Arc::ptr_eq(&st.stepped, &st.model)
+                && self.deltas.lock().expect("delta lock").manifest(&st.next_root, 0).is_none()
+            {
+                let source = self.clone();
+                crate::mem::on_worker("publish", Box::new(move || source.publish_update(&st, height)));
+            }
+        }
         self.book.set_listen(local);
         let node = self.clone();
         let stop = Arc::new(AtomicBool::new(false));

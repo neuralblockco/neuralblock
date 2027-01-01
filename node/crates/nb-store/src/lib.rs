@@ -165,9 +165,22 @@ struct Entry {
     offset: u64,
 }
 
+/// One run of validated disconnect records at startup. A following
+/// connect proves a replacement started, not when the original switch ended.
+#[derive(Debug)]
+pub struct StartupFork {
+    pub sequence: u64,
+    pub old: [u8; 32],
+    pub base: u32,
+    pub first: Option<[u8; 32]>,
+}
+type Forks = std::collections::VecDeque<StartupFork>;
+
 /// The block log and the chain index of one data directory (`blocks.dat`,
 /// `index.dat`, `work.dat`). Blocks are read from the log on demand.
 pub struct BlockStore {
+    startup_forks: Forks,
+    lost_history: bool,
     dir: PathBuf,
     blocks_file: File,
     /// A second handle on `blocks.dat` for reads (`&self` methods).
@@ -228,10 +241,14 @@ impl BlockStore {
         let mut chain_work = Vec::new();
         // Any index error, including I/O, selects the rebuild: the log is the
         // source of truth.
-        let index_ok = scan_index(&mut index_file, &entries, &recorded, &mut chain, &mut chain_work).unwrap_or(false);
+        let mut startup_forks = Forks::new();
+        let index_ok =
+            scan_index(&mut startup_forks, &mut index_file, &entries, &recorded, &mut chain, &mut chain_work)
+                .unwrap_or(false);
         // An empty index next to a non-empty log (index deleted) also rebuilds.
         let needs_rebuild = !index_ok || chain.is_empty() && !entries.is_empty();
         let index_file = if needs_rebuild {
+            startup_forks.clear();
             chain.clear();
             chain_work.clear();
             None
@@ -239,7 +256,19 @@ impl BlockStore {
             Some(index_file)
         };
 
-        Ok(BlockStore { dir, blocks_file, reader, index_file, work_file, entries, recorded, chain, chain_work })
+        Ok(BlockStore {
+            startup_forks,
+            lost_history: needs_rebuild,
+            dir,
+            blocks_file,
+            reader,
+            index_file,
+            work_file,
+            entries,
+            recorded,
+            chain,
+            chain_work,
+        })
     }
 
     /// True when the index was missing or inconsistent and no chain was named yet.
@@ -293,6 +322,9 @@ impl BlockStore {
         }
         let index_path = self.dir.join("index.dat");
         // The old file is closed before the new one takes its name.
+        mark_loss(&self.dir, chain.len().saturating_sub(1) as u32)?;
+        self.startup_forks.clear();
+        self.lost_history = true;
         self.index_file = None;
         write_index(&index_path, &chain, &chain_work)?;
         self.index_file = Some(OpenOptions::new().read(true).write(true).open(&index_path)?);
@@ -301,6 +333,10 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Validated historical disconnect runs, newest 256, from opening this store only.
+    pub fn startup_forks(&self) -> (&Forks, bool) {
+        (&self.startup_forks, self.lost_history)
+    }
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -580,6 +616,7 @@ fn scan_works(file: &mut File, entries: &BTreeMap<[u8; 32], Entry>) -> Result<BT
 /// last, unknown block, wrong parent or work, disconnect of a non-tip), so
 /// the caller rebuilds it. A torn last record is cut off and is not an error.
 fn scan_index(
+    forks: &mut Forks,
     file: &mut File,
     entries: &BTreeMap<[u8; 32], Entry>,
     recorded: &BTreeMap<[u8; 32], Work>,
@@ -646,12 +683,29 @@ fn scan_index(
                 if recorded_cum != expected {
                     return Ok(false);
                 }
+                if let Some(e) = forks.back_mut()
+                    && e.first.is_none()
+                {
+                    e.first = Some(id);
+                }
                 chain.push(id);
                 chain_work.push(expected);
             }
             EVENT_DISCONNECT if payload_len == DISCONNECT_PAYLOAD => {
                 if chain.pop() != Some(id) || chain_work.pop().is_none() {
                     return Ok(false);
+                }
+                let base = chain.len().saturating_sub(1) as u32;
+                if let Some(e) = forks.back_mut()
+                    && e.first.is_none()
+                {
+                    e.base = base;
+                } else {
+                    let sequence = forks.back().map_or(1, |e| e.sequence + 1);
+                    if forks.len() == 256 {
+                        forks.pop_front();
+                    }
+                    forks.push_back(StartupFork { sequence, old: id, base, first: None });
                 }
             }
             _ => return Ok(false),
@@ -734,3 +788,50 @@ fn sync_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests;
+
+const LOSS: &str = "provenance-lost-v1";
+
+// Write before replacing the index. A torn marker still signals uncertainty.
+// Never replace the earliest evidence, even on another rebuild.
+fn mark_loss(dir: &Path, height: u32) -> io::Result<()> {
+    let path = dir.join(LOSS);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+            let mut data = height.to_le_bytes().to_vec();
+            data.extend_from_slice(&at.to_le_bytes());
+            let digest = blake3::hash(&data);
+            data.extend_from_slice(digest.as_bytes());
+            file.write_all(&data)?;
+            file.sync_all()?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::other("invalid provenance marker"));
+            }
+            OpenOptions::new().read(true).write(true).open(path)?.sync_all()?;
+        }
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Missing is clean. Invalid or inaccessible is degraded with unknown details.
+pub fn provenance_loss(dir: &Path) -> io::Result<Option<(u32, u64)>> {
+    let path = dir.join(LOSS);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid provenance marker");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() && meta.len() == 44 => {}
+        Ok(_) => return Err(invalid()),
+        Err(e) => return Err(e),
+    }
+    let mut data = [0; 44];
+    File::open(path)?.read_exact(&mut data)?;
+    if blake3::hash(&data[..12]).as_bytes() != &data[12..] {
+        return Err(invalid());
+    }
+    Ok(Some((u32::from_le_bytes(data[..4].try_into().unwrap()), u64::from_le_bytes(data[4..12].try_into().unwrap()))))
+}

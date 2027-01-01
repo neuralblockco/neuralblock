@@ -409,6 +409,10 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             Ok(Value::String(hex(&b.encode())))
         }
         "submitshares" => rpc_chain::submitshares(node, params),
+        "getreorgs" => crate::forklog::feed(node, params),
+        "gettxchainstatus" => crate::recovery::status(node, params),
+        "getreorgpayments" if params.is_empty() => Ok(crate::recovery::report(node)),
+        "getreorgpayments" => Err(RpcError::new(-32602, "getreorgpayments takes no arguments")),
         "getrawmempool" => Ok(Value::Array(node.mempool_ids().iter().map(|id| Value::String(hex(id))).collect())),
         "getpeerinfo" => Ok(Value::Array(
             node.peer_info()
