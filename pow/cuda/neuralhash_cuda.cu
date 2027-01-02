@@ -503,7 +503,10 @@ struct KWbar { /* head row means: rdiv(sum_n W16[k][n], V) */
 
 extern "C" int nbg_model_upload_state(nbg_model *m, const nh_state *s) {
 #ifdef __CUDACC__
-    cudaSetDevice(m->dev);
+    if (cudaSetDevice(m->dev) != cudaSuccess) return -1;
+    /* Model uploads have no owning worker stream. A previous context used on
+     * this thread may already have been released by a different thread. */
+    g_nb_stream = 0;
 #endif
     const nh_profile *p = m->p;
     if (s->p->ntensors != p->ntensors) return -1;
@@ -904,7 +907,10 @@ extern "C" void nbg_set_trace(nbg_ctx *c, nh_trace_fn fn, void *ctx) {
 }
 extern "C" int nbg_model_upload_bind(nbg_model *m, const nbg_bind *b) {
 #ifdef __CUDACC__
-    cudaSetDevice(m->dev);
+    if (cudaSetDevice(m->dev) != cudaSuccess) return -1;
+    /* Model uploads have no owning worker stream. A previous context used on
+     * this thread may already have been released by a different thread. */
+    g_nb_stream = 0;
 #endif
     g_nb_err = 0;
     m->bind_level = b ? b->level : 0;
