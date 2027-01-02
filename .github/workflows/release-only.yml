@@ -37,7 +37,7 @@ jobs:
           nvcc --version | tail -1
           NB_CARGO_ARGS="-p nb-node --features nb-node/cuda" bash scripts/release-build.sh
           mkdir -p dist/gpu && cp node/target/release/nb-node dist/gpu/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nb-node-linux-x86_64-cuda
           path: dist/gpu/
@@ -57,7 +57,7 @@ jobs:
           NB_CARGO_ARGS="--bin nb-node --bin nb-wallet --bin nb-miner-cpu --bin nb-seeder" bash scripts/release-build.sh
           mkdir -p dist/linux-x86_64
           cp node/target/release/{nb-node,nb-wallet,nb-miner-cpu,nb-seeder} dist/linux-x86_64/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nb-linux-x86_64
           path: dist/linux-x86_64/
@@ -84,7 +84,7 @@ jobs:
           NB_PARALLEL_STEP=1 NB_CARGO_ARGS="--bin nb-node" bash scripts/release-build.sh
           mkdir -p dist/linux-openmp && cp node/target/release/nb-node dist/linux-openmp/
           ldd dist/linux-openmp/nb-node | grep -i gomp || echo "note: gomp not dynamically linked (static or inlined)"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nb-node-linux-x86_64-openmp
           path: dist/linux-openmp/
