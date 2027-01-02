@@ -45,8 +45,15 @@ pub(crate) fn refuse(shared: &Shared, id: u64, why: &str) {
 /// Starts the thread that runs the calls; the reader hands them over through the returned sender.
 pub(crate) fn spawn(shared: Arc<Shared>, eval: Arc<dyn Evaluator>) -> Sender<Task> {
     let (tx, rx): (Sender<Task>, Receiver<Task>) = channel();
+    // Shared owns the sender. Holding it strongly while waiting would keep the
+    // channel, verifier thread and socket alive after every disconnect.
+    let shared = Arc::downgrade(&shared);
     thread::spawn(move || {
         for task in rx {
+            let Some(shared) = shared.upgrade() else { break };
+            if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let id = task.call.id;
             let started = std::time::Instant::now();
             match run(&*eval, &task) {
